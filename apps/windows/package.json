@@ -1,7 +1,7 @@
 {
   "name": "pastepigeon-windows",
   "private": true,
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "PastePigeon desktop app for Windows (Tauri 2 + React + TypeScript)",
   "type": "module",
   "scripts": {

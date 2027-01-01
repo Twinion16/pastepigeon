@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "pastepigeon"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "pigeon-core",
  "qrcode",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-core"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",
