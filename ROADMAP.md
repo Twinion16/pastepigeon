@@ -36,17 +36,18 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - Pause clipboard sync toggle: stops local capture/send and auto-applying remote items (incoming items still land in history); a banner shows the paused state with a one-click resume.
 - Auto-reconnect: addresses that worked for a trusted device are remembered in `settings.json` and redialled quietly in the background while the device is offline (toggle in Settings, default on).
 - LAN discovery: the app answers UDP discovery probes (device id, display name, listen port; no clipboard data or pairing tokens), broadcasts probes for trusted devices, and auto-connects to offline trusted devices it finds. Can be turned off in Settings; without a remembered address or discovery answer, a manual connect from the Devices tab still works.
-- Settings: device name, pause sync, auto-reconnect, LAN discovery, sensitive policy (`block` default / `allow`), retention days, listen status with honest error banner, data folder and version info.
+- Start with Windows: Settings → Startup writes (or removes) the per-user Run key value `PastePigeon` as `"<current exe>" --hidden`; `--hidden` launches straight into the tray (the window is created hidden and only shown on a normal launch). The status reports whether the stored command matches the running executable. No elevation required; unit tests cover the registry round-trip.
+- Settings: device name, pause sync, auto-reconnect, LAN discovery, start with Windows, sensitive policy (`block` default / `allow`), retention days, listen status with honest error banner, data folder and version info.
 - Tray: Open, Pair a device…, Quit; closing the window hides it so sync keeps running.
-- Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo clippy -- -D warnings`, debug build; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block, paused sync behaviour, auto-reconnect via remembered address, and LAN discovery auto-connect to a trusted CLI host).
-- Not in this phase: code-signed installers, OS autostart toggle, mDNS/service-record discovery, NAT traversal.
+- Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo clippy -- -D warnings`, debug build, autostart unit tests; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block, paused sync behaviour, auto-reconnect via remembered address, LAN discovery auto-connect to a trusted CLI host, visible window on a normal launch and no visible window with `--hidden` while sync keeps working).
+- Not in this phase: code-signed installers, mDNS/service-record discovery, NAT traversal.
 
 ## Phase 4 — Open-source project hygiene and CI ✅
 
 - ✅ MIT license, README, protocol spec, ADR, roadmap, security policy, contributing guide.
 - ✅ GitHub Actions workflow: Rust fmt/clippy/test + E2E smoke, Windows Tauri check, Android build job.
 - ✅ Repository pushed to GitHub and CI verified green (Rust, Windows Tauri and Android debug APK jobs all passed).
-- ✅ Automated release workflow (`.github/workflows/release.yml`): tagged pushes build the Windows NSIS installer, portable exe, Windows and Linux CLI, generate `SHA256SUMS.txt` and publish to GitHub Releases. Previews published: [`v0.1.0-alpha.1`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.1) and [`v0.1.0-alpha.2`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.2) (unsigned pre-releases, all five assets attached; alpha.2 adds LAN discovery).
+- ✅ Automated release workflow (`.github/workflows/release.yml`): tagged pushes build the Windows NSIS installer, portable exe, Windows and Linux CLI, generate `SHA256SUMS.txt` and publish to GitHub Releases. Previews published: [`v0.1.0-alpha.1`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.1), [`v0.1.0-alpha.2`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.2) (LAN discovery) and [`v0.1.0-alpha.3`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.3) (Start with Windows + hidden tray startup) — unsigned pre-releases, all five assets attached.
 - ⬜ Authenticode code-signing for Windows binaries, signed Android release builds and an automated update mechanism.
 
 ## Phase 5 — Android app 🟡 (scaffold)
@@ -90,5 +91,6 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - Sensitive-content detection is heuristic and best effort; it can miss secrets and can flag benign text. Manual Quick send is intentionally not blocked.
 - Auto-apply replaces the local clipboard without an extra confirmation prompt when the device permission `auto_apply` is on (the default); users can turn it off per device, or pause sync globally so received items only land in history.
 - Auto-reconnect uses addresses remembered from earlier successful connections plus LAN discovery answers; if broadcast is blocked on the network or the peer is on another subnet, a paired device needs one manual connect from the Devices tab.
+- "Start with Windows" writes a per-user Run entry with the absolute path of the executable you toggled it from; after moving the portable exe, toggle it off and on again. It does not register a scheduled task or service.
 - Android app is a scaffold without sync transport; iOS/macOS are not started.
 - No independent security audit; pre-release builds are not recommended for highly sensitive data.
