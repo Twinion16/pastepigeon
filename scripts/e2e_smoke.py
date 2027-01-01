@@ -11,10 +11,12 @@ Covers:
   * trusted reconnect without pairing (`pigeon send`)
   * sensitive-content blocking end to end
   * rejection of an untrusted device that knows the host key
+  * LAN discovery probe/announce and `pigeon send --discover`
 """
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,12 @@ if not os.path.exists(EXE):
 
 def run(args, **kw):
     return subprocess.run([EXE, *args], capture_output=True, text=True, timeout=30, **kw)
+
+
+def free_udp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def wait_for_line(proc, pattern, timeout=15):
@@ -130,6 +138,34 @@ def main():
         assert "REFUSED" in "\n".join(h4_lines) + (h4_out or "")
         assert open(os.path.join(host_dir, "clipboard.txt"), encoding="utf-8").read() == "trusted hello"
         print("[ok] untrusted device rejected (not_trusted)")
+
+        # 5. LAN discovery: a trusted host answers UDP probes and send --discover works.
+        discovery_port = free_udp_port()
+        host5 = subprocess.Popen(
+            [EXE, "--data-dir", host_dir, "host", "--bind", "0.0.0.0:0",
+             "--discover", "--discovery-port", str(discovery_port), "--once",
+             "--send", "reply via discovery"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        _, h5_lines = wait_for_line(host5, r"LISTENING addr=0\.0\.0\.0:\d+")
+        found = run(["--data-dir", guest_dir, "discover", "--discovery-port",
+                     str(discovery_port), "--timeout", "2"])
+        assert found.returncode == 0, found.stdout + found.stderr
+        assert "DISCOVERED_COUNT=1" in found.stdout and hid in found.stdout, (
+            found.stdout + found.stderr
+        )
+        sent5 = run(["--data-dir", guest_dir, "send", "--discover", "--device", hid,
+                     "--text", "hello via discovery", "--discovery-port",
+                     str(discovery_port), "--timeout", "3"])
+        h5_out, _ = host5.communicate(timeout=30)
+        h5_text = "\n".join(h5_lines) + h5_out
+        assert sent5.returncode == 0, sent5.stdout + sent5.stderr
+        assert "DISCOVERED device_id=" in sent5.stdout, sent5.stdout
+        assert host5.returncode == 0, h5_text
+        assert "hello via discovery" in h5_text, h5_text
+        assert open(os.path.join(host_dir, "clipboard.txt"), encoding="utf-8").read() == "hello via discovery"
+        assert open(os.path.join(guest_dir, "clipboard.txt"), encoding="utf-8").read() == "reply via discovery"
+        print("[ok] LAN discovery: trusted host found and used without an address")
 
         print("ALL E2E CHECKS PASSED")
     finally:

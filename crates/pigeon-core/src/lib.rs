@@ -9,9 +9,11 @@
 //! * pairing URIs and encrypted sessions
 //! * trusted device store and clipboard history
 //! * loop-safe clipboard sync engine
+//! * local-network discovery of trusted devices (unauthenticated hint only)
 
 pub mod connection;
 pub mod crypto;
+pub mod discovery;
 pub mod error;
 pub mod history;
 pub mod identity;
@@ -28,6 +30,10 @@ pub use connection::{
     PairingOffer,
 };
 pub use crypto::derive_sas;
+pub use discovery::{
+    AnnouncementInfo, DiscoveredPeer, DiscoveryBrowser, DiscoveryResponder, DEFAULT_DISCOVERY_PORT,
+    DISCOVERY_PROBE,
+};
 pub use error::{Error, Result};
 pub use history::{EntrySource, History, HistoryEntry, HistoryFilter, SourceFilter};
 pub use identity::{Identity, Platform};

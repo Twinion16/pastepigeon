@@ -6,16 +6,20 @@
 //! clipboard text to `<data-dir>/clipboard.txt` (headless stand-in for the OS
 //! clipboard).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use pigeon_core::connection::{parse_platform, ActiveSession};
+use pigeon_core::discovery::{
+    DiscoveredPeer, DiscoveryBrowser, DiscoveryResponder, DEFAULT_DISCOVERY_PORT,
+};
 use pigeon_core::history::{History, HistoryFilter, SourceFilter};
 use pigeon_core::identity::{Identity, Platform};
 use pigeon_core::model::ContentKind;
@@ -86,6 +90,7 @@ fn run(raw: Vec<String>) -> std::result::Result<(), String> {
         "host" => cmd_host(&data_dir, rest),
         "join" => cmd_join(&data_dir, rest),
         "send" => cmd_send(&data_dir, rest),
+        "discover" => cmd_discover(&data_dir, rest),
         other => Err(format!("unknown command '{other}'. Run `pigeon --help`.")),
     }
 }
@@ -106,6 +111,7 @@ COMMANDS:
     host        Listen for pairing/trusted connections and receive clipboard items
     join        Pair with a host using a pastepigeon:// URI
     send        Send clipboard text to an already-trusted host
+    discover    List trusted devices that answer on the local network
     help        Show this help
 
 Run `pigeon <command> --help` for command-specific options.
@@ -638,10 +644,90 @@ fn var_loop(
     Ok(())
 }
 
+fn parse_discovery_port(args: &Args) -> std::result::Result<u16, String> {
+    match args.value("discovery-port") {
+        Some(value) => value
+            .parse::<u16>()
+            .map_err(|_| "discovery-port must be a UDP port number (1-65535)".to_string()),
+        None => Ok(DEFAULT_DISCOVERY_PORT),
+    }
+}
+
+fn parse_timeout_secs(args: &Args, default_secs: f64) -> std::result::Result<f64, String> {
+    let secs = match args.value("timeout") {
+        Some(value) => value
+            .parse::<f64>()
+            .map_err(|_| "timeout must be a number of seconds".to_string())?,
+        None => default_secs,
+    };
+    if !(secs > 0.0 && secs <= 60.0) {
+        return Err("timeout must be greater than 0 and at most 60 seconds".into());
+    }
+    Ok(secs)
+}
+
+fn cmd_discover(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
+    let args = Args::parse(raw, &["timeout", "discovery-port"])?;
+    if args.has("help") {
+        println!(
+            "\
+USAGE: pigeon discover [options]
+
+Broadcast a discovery probe and print trusted devices that answer on the
+local network. The probe contains no device ids or clipboard data; responders
+announce their device id, display name and TCP listen port.
+
+  --timeout <seconds>      How long to wait for answers (default 2)
+  --discovery-port <port>  UDP discovery port (default {DEFAULT_DISCOVERY_PORT})
+"
+        );
+        return Ok(());
+    }
+    let port = parse_discovery_port(&args)?;
+    if port == 0 {
+        return Err("discovery-port must be between 1 and 65535".into());
+    }
+    let timeout = Duration::from_secs_f64(parse_timeout_secs(&args, 2.0)?);
+    let state = State::load(dir)?;
+    let self_id = state.identity.device_id();
+    let browser =
+        DiscoveryBrowser::bind(port).map_err(|e| format!("cannot open discovery socket: {e}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut next_probe = Instant::now();
+    let mut found: BTreeMap<String, DiscoveredPeer> = BTreeMap::new();
+    while Instant::now() < deadline {
+        if Instant::now() >= next_probe {
+            let _ = browser.probe();
+            next_probe = Instant::now() + Duration::from_millis(600);
+        }
+        for peer in browser.drain_trusted(&self_id, &state.trust) {
+            found.entry(peer.device_id.clone()).or_insert(peer);
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    for peer in found.values() {
+        println!(
+            "FOUND device_id={} name={:?} addr={}",
+            peer.device_id, peer.name, peer.addr
+        );
+    }
+    println!("DISCOVERED_COUNT={}", found.len());
+    Ok(())
+}
+
 fn cmd_host(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
     let args = Args::parse(
         raw,
-        &["bind", "name", "ttl", "send", "sensitive", "max-sessions"],
+        &[
+            "bind",
+            "name",
+            "ttl",
+            "send",
+            "sensitive",
+            "max-sessions",
+            "discovery-port",
+        ],
     )?;
     if args.has("help") {
         println!(
@@ -657,6 +743,8 @@ USAGE: pigeon host [options]
   --once                Exit after the first completed session
   --sensitive <mode>    block (default) or allow automatic sensitive-content sync
   --max-sessions <n>    Exit after n sessions
+  --discover            Answer LAN discovery probes for this host
+  --discovery-port <p>  UDP port for --discover (default {DEFAULT_DISCOVERY_PORT})
 "
         );
         return Ok(());
@@ -701,6 +789,37 @@ USAGE: pigeon host [options]
     let listener = TcpListener::bind(bind).map_err(|e| format!("cannot bind {bind}: {e}"))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let advertise = advertised_addr(bind, local_addr);
+
+    // Kept alive for the lifetime of the host loop; dropping it stops the
+    // responder thread. Discovery is opt-in so headless nodes stay silent on
+    // the LAN unless asked.
+    let _discovery_responder = if args.has("discover") {
+        let discovery_port = parse_discovery_port(&args)?;
+        if discovery_port == 0 {
+            return Err("discovery-port must be between 1 and 65535".into());
+        }
+        match DiscoveryResponder::spawn(
+            state.identity.device_id(),
+            state.identity.name.clone(),
+            local_addr.port(),
+            discovery_port,
+        ) {
+            Ok(responder) => {
+                println!(
+                    "DISCOVERY port={discovery_port} device_id={}",
+                    state.identity.device_id()
+                );
+                Some(responder)
+            }
+            Err(e) => {
+                eprintln!("warning: LAN discovery unavailable on UDP port {discovery_port}: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut offer = if args.has("pair") {
         let offer = PairingOffer::new(&state.identity, advertise, ttl_secs * 1000, now_ms())
             .map_err(|e| e.to_string())?;
@@ -849,42 +968,110 @@ USAGE: pigeon join <pastepigeon://pair?...> [options]
     Ok(())
 }
 
+/// Probe for a specific trusted device and return the first answer, or an
+/// error if none arrives before `timeout`.
+fn discover_peer(
+    trust: &TrustStore,
+    self_id: &str,
+    device_id: &str,
+    port: u16,
+    timeout: Duration,
+) -> std::result::Result<DiscoveredPeer, String> {
+    let browser =
+        DiscoveryBrowser::bind(port).map_err(|e| format!("cannot open discovery socket: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    let mut next_probe = Instant::now();
+    while Instant::now() < deadline {
+        if Instant::now() >= next_probe {
+            let _ = browser.probe();
+            next_probe = Instant::now() + Duration::from_millis(600);
+        }
+        if let Some(peer) = browser
+            .drain_trusted(self_id, trust)
+            .into_iter()
+            .find(|peer| peer.device_id == device_id)
+        {
+            return Ok(peer);
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    Err(format!(
+        "no announcement received for trusted device {} on UDP port {port} (is the host running with --discover?)",
+        &device_id[..device_id.len().min(8)]
+    ))
+}
+
 fn cmd_send(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
-    let args = Args::parse(raw, &["text", "device"])?;
+    let args = Args::parse(raw, &["text", "device", "discovery-port", "timeout"])?;
     if args.has("help") {
         println!(
             "\
-USAGE: pigeon send <host-address> --text <text> [--device <device-id-or-prefix>]
+USAGE:
+    pigeon send <host-address> --text <text> --device <device-id-or-prefix>
+    pigeon send --discover --device <device-id-or-prefix> --text <text> [options]
 
 The host must be running `pigeon host` and must already trust this device.
-  --text <text>      Clipboard text to send (required)
-  --device <id>      Host device id or unique prefix. If omitted, the host is
-                     looked up by address among trusted devices.
+  --text <text>          Clipboard text to send (required)
+  --device <id>          Host device id or unique prefix (required)
+  --discover             Find the host on the local network instead of using an address
+  --discovery-port <p>   UDP discovery port for --discover (default {DEFAULT_DISCOVERY_PORT})
+  --timeout <seconds>    How long --discover waits for the host (default 3)
 "
         );
         return Ok(());
     }
-    let Some(addr_text) = args.positionals.first() else {
-        return Err("usage: pigeon send <host-address> --text <text>".into());
-    };
-    let addr: SocketAddr = addr_text
-        .parse()
-        .map_err(|_| "host address must be IP:port (for example 192.168.1.20:47823)".to_string())?;
     let Some(text) = args.value("text") else {
         return Err("--text is required".into());
     };
+    let discover = args.has("discover");
     let mut state = State::load(dir)?;
 
-    let host_id = match args.value("device") {
-        Some(prefix) => resolve_device(&state.trust, prefix)?,
-        None => {
-            // Trusted stores do not record addresses; allow the host id itself
-            // as the positional device lookup only for localhost demos.
+    let (addr, host_id) = match (args.positionals.first(), discover) {
+        (Some(_), true) => {
+            return Err("give either a host address or --discover, not both".into());
+        }
+        (None, false) => {
             return Err(
-                "specify --device <host-device-id> (run `pigeon devices` on the host)".into(),
+                "usage: pigeon send <host-address> --text <text> --device <id> (or --discover --device <id> --text <text>)"
+                    .into(),
             );
         }
+        (Some(addr_text), false) => {
+            let addr: SocketAddr = addr_text.parse().map_err(|_| {
+                "host address must be IP:port (for example 192.168.1.20:47823)".to_string()
+            })?;
+            let Some(prefix) = args.value("device") else {
+                return Err(
+                    "specify --device <host-device-id> (run `pigeon devices` on the host)".into(),
+                );
+            };
+            (addr, resolve_device(&state.trust, prefix)?)
+        }
+        (None, true) => {
+            let Some(prefix) = args.value("device") else {
+                return Err("--device is required with --discover".into());
+            };
+            let host_id = resolve_device(&state.trust, prefix)?;
+            let port = parse_discovery_port(&args)?;
+            if port == 0 {
+                return Err("discovery-port must be between 1 and 65535".into());
+            }
+            let timeout = Duration::from_secs_f64(parse_timeout_secs(&args, 3.0)?);
+            let peer = discover_peer(
+                &state.trust,
+                &state.identity.device_id(),
+                &host_id,
+                port,
+                timeout,
+            )?;
+            println!(
+                "DISCOVERED device_id={} addr={} name={:?}",
+                peer.device_id, peer.addr, peer.name
+            );
+            (peer.addr, host_id)
+        }
     };
+
     let mut active = connect_trusted(addr, &host_id, &state.identity, &state.trust, now_ms())
         .map_err(|e| format!("trusted connect failed: {e}"))?;
     announce_session(&active);
