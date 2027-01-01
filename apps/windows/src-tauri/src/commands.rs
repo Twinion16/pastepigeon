@@ -69,6 +69,25 @@ pub fn set_settings(
     Ok(build_status(&state))
 }
 
+/// Pause or resume automatic clipboard capture/apply. Manual Quick send and
+/// history stay available either way.
+#[tauri::command]
+pub fn set_sync_paused(state: State<'_, AppState>, paused: bool) -> Result<StatusDto, String> {
+    state.settings.lock_ok().sync_paused = paused;
+    state.save_settings()?;
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn set_auto_reconnect(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<StatusDto, String> {
+    state.settings.lock_ok().auto_reconnect = enabled;
+    state.save_settings()?;
+    Ok(build_status(&state))
+}
+
 #[tauri::command]
 pub fn open_pairing(
     state: State<'_, AppState>,
@@ -216,6 +235,11 @@ pub fn forget_device(state: State<'_, AppState>, device_id: String) -> Result<St
         }
     }
     state.save_trust()?;
+    // A forgotten device must not be re-dialled by auto-reconnect.
+    let removed_addr = state.settings.lock_ok().known_addrs.remove(&device_id);
+    if removed_addr.is_some() {
+        state.save_settings()?;
+    }
     net::close_peer_session(&state, &device_id);
     Ok(build_status(&state))
 }

@@ -23,6 +23,14 @@ export async function setSettings(
   });
 }
 
+export async function setSyncPaused(paused: boolean): Promise<StatusDto> {
+  return invoke<StatusDto>("set_sync_paused", { paused });
+}
+
+export async function setAutoReconnect(enabled: boolean): Promise<StatusDto> {
+  return invoke<StatusDto>("set_auto_reconnect", { enabled });
+}
+
 export async function openPairing(ttlSecs?: number): Promise<StatusDto> {
   return invoke<StatusDto>("open_pairing", { ttlSecs: ttlSecs ?? null });
 }

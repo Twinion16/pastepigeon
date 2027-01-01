@@ -30,6 +30,7 @@ pub fn run() {
             if let Some(listener) = listener {
                 net::spawn_listener(handle.clone(), listener);
             }
+            net::spawn_reconnect_loop(handle.clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -45,6 +46,8 @@ pub fn run() {
             commands::get_history,
             commands::update_profile,
             commands::set_settings,
+            commands::set_sync_paused,
+            commands::set_auto_reconnect,
             commands::open_pairing,
             commands::close_pairing,
             commands::respond_pairing,

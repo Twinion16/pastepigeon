@@ -34,6 +34,8 @@ export interface SettingsDto {
   listen_port: number;
   sensitive_policy: "block" | "allow";
   retention_days: number;
+  sync_paused: boolean;
+  auto_reconnect: boolean;
 }
 
 export interface StatusDto {

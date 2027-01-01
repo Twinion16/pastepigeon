@@ -2,7 +2,7 @@
 //! per-session event loop. All messages are end-to-end encrypted by
 //! `pigeon-core` (Noise XX / ChaCha20-Poly1305).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,10 @@ const MAX_ADMISSIONS: u64 = 16;
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often a session thread polls its socket for incoming frames.
 const SESSION_POLL: Duration = Duration::from_millis(25);
+/// How often the reconnect loop looks for offline trusted devices to redial.
+const RECONNECT_TICK: Duration = Duration::from_secs(5);
+/// Minimum time between reconnect attempts to the same device.
+const RECONNECT_RETRY_MS: u64 = 20_000;
 
 struct ResetFlag<'a>(&'a AtomicBool);
 
@@ -323,6 +327,9 @@ fn handle_peer_message(
             let mut ack_reason: Option<String> = None;
             let mut toast: Option<(&'static str, String)> = None;
 
+            // Pausing sync leaves incoming items in history but stops them
+            // from replacing whatever the user is doing on this PC's clipboard.
+            let paused = state.settings.lock_ok().sync_paused;
             if !permissions.clipboard_sync {
                 ack_reason = Some("clipboard sync is disabled for this device".into());
             } else {
@@ -333,7 +340,9 @@ fn handle_peer_message(
                         // Remember the hash before writing the clipboard so the
                         // resulting OS change notification is not captured as a
                         // fresh local copy and echoed back to peers.
-                        RemoteOutcome::Stored { item } if permissions.auto_apply => {
+                        RemoteOutcome::Stored { item }
+                            if permissions.auto_apply && !paused =>
+                        {
                             engine.note_applied_to_clipboard(item);
                             true
                         }
@@ -363,6 +372,13 @@ fn handle_peer_message(
                                     ));
                                 }
                             }
+                        } else if permissions.auto_apply && paused {
+                            toast = Some((
+                                "info",
+                                format!(
+                                    "Received from {peer_name} and saved to history (sync is paused)."
+                                ),
+                            ));
                         } else {
                             toast = Some((
                                 "info",
@@ -457,6 +473,12 @@ fn clean_reason(reason: &str) -> String {
 /// Locally copied clipboard text was observed by the watcher thread.
 pub fn handle_local_clipboard(app: &AppHandle, text: String) {
     let state = app.state::<AppState>();
+    if state.settings.lock_ok().sync_paused {
+        // Remember what is on the clipboard while paused so resuming sync
+        // does not suddenly capture and broadcast old copies.
+        state.engine.lock_ok().prime_clipboard(Some(&text));
+        return;
+    }
     let outcome = state.engine.lock_ok().capture_local(&text, now_ms());
     match outcome {
         CaptureOutcome::Stored { item } => {
@@ -522,6 +544,27 @@ pub fn broadcast_item(app: &AppHandle, item: &pigeon_core::ClipboardItem) -> usi
     queued
 }
 
+/// Remember the address that worked for a trusted device so the reconnect
+/// loop can redial it later.
+fn remember_peer_addr(app: &AppHandle, device_id: &str, addr: SocketAddr) {
+    let state = app.state::<AppState>();
+    let changed = {
+        let mut settings = state.settings.lock_ok();
+        let value = addr.to_string();
+        if settings.known_addrs.get(device_id) == Some(&value) {
+            false
+        } else {
+            settings.known_addrs.insert(device_id.to_string(), value);
+            true
+        }
+    };
+    if changed {
+        if let Err(error) = state.save_settings() {
+            eprintln!("pastepigeon: {error}");
+        }
+    }
+}
+
 /// Connect to a trusted device's host in the background.
 pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: SocketAddr) {
     let state = app.state::<AppState>();
@@ -530,12 +573,87 @@ pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: SocketAddr
 
     thread::spawn(move || match connect_trusted(addr, &device_id, &identity, &trust, now_ms()) {
         Ok(active) => {
+            remember_peer_addr(&app, &device_id, addr);
             let name = active.peer.name.clone();
             spawn_session(&app, active);
             emit_toast(&app, "success", &format!("Secure link established with {name}."));
         }
         Err(error) => {
             emit_toast(&app, "error", &format!("Could not connect: {error}"));
+        }
+    });
+}
+
+/// Quietly redial trusted devices whose address was remembered from an
+/// earlier successful connection. Failures are expected (the peer may simply
+/// be offline) and never produce toasts or logs.
+pub fn spawn_reconnect_loop(app: AppHandle) {
+    thread::spawn(move || {
+        // Let startup finish before dialling.
+        thread::sleep(Duration::from_secs(2));
+        let mut last_attempt: HashMap<String, u64> = HashMap::new();
+        loop {
+            let state = app.state::<AppState>();
+            let (enabled, known) = {
+                let settings = state.settings.lock_ok();
+                (settings.auto_reconnect, settings.known_addrs.clone())
+            };
+            if enabled && !known.is_empty() {
+                let trust = state.trust.lock_ok().clone();
+                let online: HashSet<String> = state
+                    .sessions
+                    .lock_ok()
+                    .sessions
+                    .keys()
+                    .cloned()
+                    .collect();
+                let now = now_ms();
+                last_attempt.retain(|device_id, _| trust.find_by_id(device_id).is_some());
+                for device in &trust.devices {
+                    if online.contains(&device.device_id) {
+                        continue;
+                    }
+                    let Some(addr_text) = known.get(&device.device_id) else {
+                        continue;
+                    };
+                    let Ok(addr) = addr_text.parse::<SocketAddr>() else {
+                        continue;
+                    };
+                    let last = last_attempt.get(&device.device_id).copied().unwrap_or(0);
+                    if now.saturating_sub(last) < RECONNECT_RETRY_MS {
+                        continue;
+                    }
+                    last_attempt.insert(device.device_id.clone(), now);
+
+                    let identity = state.identity.lock_ok().clone();
+                    let trust_snapshot = trust.clone();
+                    let app = app.clone();
+                    let device_id = device.device_id.clone();
+                    thread::spawn(move || {
+                        let Ok(active) =
+                            connect_trusted(addr, &device_id, &identity, &trust_snapshot, now_ms())
+                        else {
+                            // The device is offline or unreachable; try again later.
+                            return;
+                        };
+                        let state = app.state::<AppState>();
+                        // The user may have forgotten the device meanwhile.
+                        if state.trust.lock_ok().find_by_id(&device_id).is_none() {
+                            let mut session = active.session;
+                            let _ = session.send(&WireMessage::Goodbye {
+                                reason: Some("device is no longer trusted".into()),
+                            });
+                            session.shutdown();
+                            return;
+                        }
+                        remember_peer_addr(&app, &device_id, addr);
+                        let name = active.peer.name.clone();
+                        spawn_session(&app, active);
+                        emit_toast(&app, "success", &format!("Reconnected to {name}."));
+                    });
+                }
+            }
+            thread::sleep(RECONNECT_TICK);
         }
     });
 }

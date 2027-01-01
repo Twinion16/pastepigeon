@@ -9,7 +9,11 @@ This launches `pastepigeon.exe` against a throwaway data directory, pairs a
      it in history and writes it to the real Windows clipboard;
   3. copying text locally on Windows is captured into the app's history;
   4. sensitive text (a password assignment) is not captured;
-  5. the app does not echo a received item back to the sender.
+  5. the app does not echo a received item back to the sender;
+  6. with sync paused, local copies are not captured and incoming items only
+     land in history (the clipboard is left alone);
+  7. with auto-reconnect enabled and a remembered address, the app redials a
+     trusted CLI host and receives an item from it without any manual action.
 
 Requirements: Windows, an interactive desktop session, and built debug binaries:
     cargo build -p pigeon-cli
@@ -129,6 +133,17 @@ def wait_for_port(port: int, proc: subprocess.Popen, timeout: float = 20.0) -> N
     raise AssertionError(f"app did not start listening on port {port}")
 
 
+def wait_for_clipboard(expected: str, timeout: float = 5.0) -> str:
+    deadline = time.time() + timeout
+    clip = ""
+    while time.time() < deadline:
+        clip = read_clipboard()
+        if clip == expected:
+            return clip
+        time.sleep(0.15)
+    return clip
+
+
 def read_history_texts(app_dir: Path) -> list[str]:
     path = app_dir / "history.json"
     for _ in range(5):
@@ -153,6 +168,55 @@ def wait_for_history(app_dir: Path, needle: str, timeout: float = 8.0) -> list[s
     raise AssertionError(f"{needle!r} never appeared in app history: {texts}")
 
 
+def write_settings(app_dir: Path, **overrides) -> None:
+    settings = {
+        "listen_port": 47823,
+        "sensitive_policy": "block",
+        "retention_days": 0,
+        "sync_paused": False,
+        "auto_reconnect": True,
+        "known_addrs": {},
+    }
+    settings.update(overrides)
+    (app_dir / "settings.json").write_text(
+        json.dumps(settings, indent=2),
+        encoding="utf-8",
+    )
+
+
+def start_app(app_dir: Path, log_path: Path) -> subprocess.Popen:
+    env = os.environ.copy()
+    env["PIGEON_DATA_DIR"] = str(app_dir)
+    log = open(log_path, "w", encoding="utf-8")
+    try:
+        return subprocess.Popen(
+            [str(APP)], env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
+    finally:
+        log.close()
+
+
+def stop_app(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def device_id_of(data_dir: Path) -> str:
+    out = subprocess.run(
+        [str(PIGEON), "--data-dir", str(data_dir), "info"],
+        capture_output=True, text=True, timeout=15, check=True,
+    ).stdout
+    match = re.search(r"device_id:\s+([0-9a-f]{32})", out)
+    assert match, f"could not parse device id from pigeon info:\n{out}"
+    return match.group(1)
+
+
 def main() -> int:
     keep = "--keep-data" in sys.argv
     for binary in (PIGEON, APP):
@@ -163,8 +227,8 @@ def main() -> int:
     seed_dir = root / "seed"
     cli_dir = root / "cli"
     app_dir = root / "appdata"
-    log_path = root / "app.log"
-    app_proc = None
+    logs: list[Path] = []
+    app_proc: subprocess.Popen | None = None
     original_clipboard = ""
     try:
         original_clipboard = read_clipboard()
@@ -203,35 +267,20 @@ def main() -> int:
         host_out, _ = host.communicate(timeout=30)
         assert joined.returncode == 0, joined.stdout + joined.stderr
         assert host.returncode == 0, (host_out or "")
-        host_id = re.search(
-            r"device_id:\s+([0-9a-f]{32})",
-            subprocess.run(
-                [str(PIGEON), "--data-dir", str(seed_dir), "info"],
-                capture_output=True, text=True, timeout=15,
-            ).stdout,
-        ).group(1)
+        host_id = device_id_of(seed_dir)
+        cli_id = device_id_of(cli_dir)
         print(f"[ok] seeded paired identity {host_id[:8]}…")
 
         app_dir.mkdir(parents=True, exist_ok=True)
         for name in ("identity.json", "trust.json"):
             shutil.copyfile(seed_dir / name, app_dir / name)
         app_port = free_port()
-        (app_dir / "settings.json").write_text(
-            json.dumps({
-                "listen_port": app_port,
-                "sensitive_policy": "block",
-                "retention_days": 0,
-            }),
-            encoding="utf-8",
-        )
+        write_settings(app_dir, listen_port=app_port)
 
-        # ---- 2. Launch the real app.
-        env = os.environ.copy()
-        env["PIGEON_DATA_DIR"] = str(app_dir)
-        with open(log_path, "w", encoding="utf-8") as log:
-            app_proc = subprocess.Popen(
-                [str(APP)], env=env, stdout=log, stderr=subprocess.STDOUT,
-            )
+        # ---- 2. Launch the real app and check normal sync.
+        log1 = root / "app1.log"
+        logs.append(log1)
+        app_proc = start_app(app_dir, log1)
         wait_for_port(app_port, app_proc)
         print(f"[ok] PastePigeon desktop app is listening on 127.0.0.1:{app_port}")
 
@@ -248,13 +297,7 @@ def main() -> int:
         texts = wait_for_history(app_dir, payload)
         print(f"[ok] CLI -> app: stored in history ({len(texts)} entries) and acked")
 
-        deadline = time.time() + 5
-        clip = ""
-        while time.time() < deadline:
-            clip = read_clipboard()
-            if clip == payload:
-                break
-            time.sleep(0.15)
+        clip = wait_for_clipboard(payload)
         assert clip == payload, f"Windows clipboard is {clip!r}, expected {payload!r}"
         print("[ok] received text was placed on the real Windows clipboard")
 
@@ -285,21 +328,100 @@ def main() -> int:
         assert (app_dir / "trust.json").exists()
         assert (app_dir / "identity.json").exists()
         print("[ok] app state persisted under its data directory")
+        stop_app(app_proc)
+        app_proc = None
+
+        # ---- 7. Paused sync: local copies are ignored and incoming items are
+        # saved to history without touching the clipboard.
+        paused_port = free_port()
+        write_settings(app_dir, listen_port=paused_port, sync_paused=True)
+        log2 = root / "app2.log"
+        logs.append(log2)
+        app_proc = start_app(app_dir, log2)
+        wait_for_port(paused_port, app_proc)
+
+        paused_local = "paused-local-" + os.urandom(4).hex()
+        write_clipboard(paused_local)
+        time.sleep(1.6)
+        history_before_pause = read_history_texts(app_dir)
+        assert all(paused_local not in t for t in history_before_pause), history_before_pause
+
+        paused_remote = "paused-remote-" + os.urandom(4).hex()
+        sent = subprocess.run(
+            [str(PIGEON), "--data-dir", str(cli_dir), "send",
+             f"127.0.0.1:{paused_port}", "--device", host_id, "--text", paused_remote],
+            capture_output=True, text=True, timeout=40,
+        )
+        assert sent.returncode == 0, sent.stdout + sent.stderr
+        assert "status=stored" in sent.stdout, sent.stdout
+        wait_for_history(app_dir, paused_remote)
+        assert read_clipboard() == paused_local, (
+            f"paused app replaced the clipboard: {read_clipboard()!r}"
+        )
+        print("[ok] paused sync ignored a local copy and only saved the incoming item to history")
+        stop_app(app_proc)
+        app_proc = None
+
+        # ---- 8. Auto-reconnect: seed a remembered address for the trusted CLI
+        # identity, start a trusted CLI host, and let the app dial it on its own.
+        cli_port = free_port()
+        auto_payload = "auto-reconnect-" + os.urandom(4).hex()
+        cli_host = subprocess.Popen(
+            [str(PIGEON), "--data-dir", str(cli_dir), "host",
+             "--bind", f"127.0.0.1:{cli_port}", "--send", auto_payload, "--once"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        assert cli_host.stdout is not None
+        listening = False
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            line = cli_host.stdout.readline()
+            if not line:
+                break
+            if line.startswith("LISTENING"):
+                listening = True
+                break
+        assert listening, "CLI host did not start listening"
+
+        auto_port = free_port()
+        write_settings(
+            app_dir,
+            listen_port=auto_port,
+            sync_paused=False,
+            auto_reconnect=True,
+            known_addrs={cli_id: f"127.0.0.1:{cli_port}"},
+        )
+        log3 = root / "app3.log"
+        logs.append(log3)
+        app_proc = start_app(app_dir, log3)
+        wait_for_port(auto_port, app_proc)
+
+        try:
+            host_out, _ = cli_host.communicate(timeout=40)
+        except subprocess.TimeoutExpired:
+            cli_host.kill()
+            host_out, _ = cli_host.communicate()
+            raise AssertionError(f"app never auto-reconnected to the CLI host:\n{host_out}")
+        assert cli_host.returncode == 0, host_out
+        assert "SESSION_CLOSED" in (host_out or ""), host_out
+        wait_for_history(app_dir, auto_payload)
+        clip = wait_for_clipboard(auto_payload)
+        assert clip == auto_payload, f"Windows clipboard is {clip!r}, expected {auto_payload!r}"
+        print("[ok] auto-reconnect redialled the trusted CLI host and received an encrypted item")
+        stop_app(app_proc)
+        app_proc = None
+
         print("WINDOWS APP SMOKE TEST PASSED")
         return 0
     except Exception as error:
         print(f"[fail] {error}")
-        if log_path.exists():
-            print("---- app.log ----")
-            print(log_path.read_text(encoding="utf-8", errors="replace")[-3000:])
+        for path in logs:
+            if path.exists():
+                print(f"---- {path.name} ----")
+                print(path.read_text(encoding="utf-8", errors="replace")[-2000:])
         return 1
     finally:
-        if app_proc is not None and app_proc.poll() is None:
-            app_proc.terminate()
-            try:
-                app_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                app_proc.kill()
+        stop_app(app_proc)
         try:
             if original_clipboard:
                 write_clipboard(original_clipboard)

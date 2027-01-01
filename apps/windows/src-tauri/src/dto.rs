@@ -69,6 +69,8 @@ pub struct SettingsDto {
     pub listen_port: u16,
     pub sensitive_policy: String,
     pub retention_days: u32,
+    pub sync_paused: bool,
+    pub auto_reconnect: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

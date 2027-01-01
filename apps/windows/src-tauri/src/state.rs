@@ -1,6 +1,6 @@
 //! Shared application state, persistence and status snapshot building.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,10 @@ fn default_listen_port() -> u16 {
     DEFAULT_LISTEN_PORT
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// User-adjustable settings persisted to `settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -44,6 +48,16 @@ pub struct Settings {
     /// `0` means "keep forever".
     #[serde(default)]
     pub retention_days: u32,
+    /// When true, copies on this PC are not captured/synced and received items
+    /// are only stored in history, never auto-applied to the clipboard.
+    #[serde(default)]
+    pub sync_paused: bool,
+    /// Quietly redial trusted devices whose last known address was remembered.
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    /// Last address a trusted device was reachable at (device id → IP:port).
+    #[serde(default)]
+    pub known_addrs: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -52,6 +66,9 @@ impl Default for Settings {
             listen_port: DEFAULT_LISTEN_PORT,
             sensitive_policy: SensitivePolicy::Block,
             retention_days: 0,
+            sync_paused: false,
+            auto_reconnect: true,
+            known_addrs: BTreeMap::new(),
         }
     }
 }
@@ -343,6 +360,8 @@ pub fn build_status(state: &AppState) -> StatusDto {
             listen_port: settings.listen_port,
             sensitive_policy: settings.sensitive_policy_label().to_string(),
             retention_days: settings.retention_days,
+            sync_paused: settings.sync_paused,
+            auto_reconnect: settings.auto_reconnect,
         },
         data_dir: state.paths.dir.display().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),

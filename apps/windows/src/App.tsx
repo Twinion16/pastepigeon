@@ -933,7 +933,9 @@ function DevicesView({
             <h3>Connect to a trusted device</h3>
             <p>
               If the other device runs a PastePigeon host (for example the CLI node on another PC),
-              connect to it without pairing again. Both devices must already trust each other.
+              connect to it without pairing again. Both devices must already trust each other. A
+              successful address is remembered and redialled automatically when auto-reconnect is
+              on.
             </p>
           </div>
         </div>
@@ -1021,6 +1023,28 @@ function SettingsView({
     }
   };
 
+  const setPaused = async (paused: boolean) => {
+    try {
+      await api.setSyncPaused(paused);
+      await refresh();
+      pushToast({
+        kind: paused ? "info" : "success",
+        message: paused ? "Clipboard sync paused." : "Clipboard sync resumed.",
+      });
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
+  const setReconnect = async (enabled: boolean) => {
+    try {
+      await api.setAutoReconnect(enabled);
+      await refresh();
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
   return (
     <div className="view settings-view">
       <section className="panel">
@@ -1061,6 +1085,48 @@ function SettingsView({
             <dd className="mono small wrap">{status.data_dir}</dd>
           </div>
         </dl>
+      </section>
+
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h3>Clipboard sync</h3>
+            <p>
+              Control automatic capture and connections. Quick send and local history keep working
+              while sync is paused.
+            </p>
+          </div>
+        </div>
+        <div className="permission-list">
+          <label className="toggle-row">
+            <div>
+              <span>Pause clipboard sync</span>
+              <small>
+                Copies on this PC are not captured or sent, and received items are saved to history
+                without replacing the clipboard.
+              </small>
+            </div>
+            <input
+              type="checkbox"
+              checked={status.settings.sync_paused}
+              onChange={() => void setPaused(!status.settings.sync_paused)}
+            />
+          </label>
+          <label className="toggle-row">
+            <div>
+              <span>Auto-reconnect to trusted devices</span>
+              <small>
+                Quietly redial trusted devices whose last address this PC remembers. Turn off to
+                connect only manually from the Devices tab.
+              </small>
+            </div>
+            <input
+              type="checkbox"
+              checked={status.settings.auto_reconnect}
+              onChange={() => void setReconnect(!status.settings.auto_reconnect)}
+            />
+          </label>
+        </div>
       </section>
 
       <section className="panel">
@@ -1251,6 +1317,22 @@ export default function App() {
     [pushToast],
   );
 
+  const setPaused = useCallback(
+    async (paused: boolean) => {
+      try {
+        await api.setSyncPaused(paused);
+        await refresh();
+        pushToast({
+          kind: paused ? "info" : "success",
+          message: paused ? "Clipboard sync paused." : "Clipboard sync resumed.",
+        });
+      } catch (e) {
+        onError(errorText(e));
+      }
+    },
+    [onError, pushToast, refresh],
+  );
+
   const onHistoryAction = useCallback(
     async (
       action: string,
@@ -1345,15 +1427,27 @@ export default function App() {
               </span>
             </div>
           </div>
-          <div className={`listen-status ${status.listen_error ? "error" : connected ? "connected" : "idle"}`}>
+          <div
+            className={`listen-status ${
+              status.listen_error
+                ? "error"
+                : status.settings.sync_paused
+                  ? "paused"
+                  : connected
+                    ? "connected"
+                    : "idle"
+            }`}
+          >
             <span className="status-dot" />
             {status.listen_error
               ? "Not listening"
-              : connected
-                ? `${status.peers.length} device${status.peers.length === 1 ? "" : "s"} connected`
-                : status.listen_addr
-                  ? "Ready for trusted devices"
-                  : "Starting…"}
+              : status.settings.sync_paused
+                ? "Sync paused"
+                : connected
+                  ? `${status.peers.length} device${status.peers.length === 1 ? "" : "s"} connected`
+                  : status.listen_addr
+                    ? "Ready for trusted devices"
+                    : "Starting…"}
           </div>
         </div>
       </aside>
@@ -1370,6 +1464,18 @@ export default function App() {
             </button>
           )}
         </header>
+
+        {status.settings.sync_paused && (
+          <div className="banner warning sync-banner" role="status">
+            <span>
+              <strong>Clipboard sync is paused.</strong> Copies on this PC are not captured or sent,
+              and incoming items are saved to history only.
+            </span>
+            <button className="button small" onClick={() => void setPaused(false)}>
+              Resume sync
+            </button>
+          </div>
+        )}
 
         {view === "clipboard" && (
           <ClipboardView history={history} onAction={onHistoryAction} goPair={() => setView("pair")} />

@@ -378,6 +378,20 @@ svg {
   box-shadow: 0 0 0 4px rgba(248, 113, 113, 0.18);
 }
 
+.listen-status.paused .status-dot {
+  background: #fbbf24;
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.2);
+}
+
+.sync-banner {
+  margin-bottom: 16px;
+}
+
+.sync-banner .button {
+  margin-left: auto;
+  flex: none;
+}
+
 .content {
   flex: 1;
   min-width: 0;
