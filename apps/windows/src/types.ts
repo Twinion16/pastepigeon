@@ -37,6 +37,7 @@ export interface SettingsDto {
   sync_paused: boolean;
   auto_reconnect: boolean;
   lan_discovery: boolean;
+  autostart: boolean;
 }
 
 export interface StatusDto {

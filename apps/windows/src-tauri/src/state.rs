@@ -379,6 +379,7 @@ pub fn build_status(state: &AppState) -> StatusDto {
             sync_paused: settings.sync_paused,
             auto_reconnect: settings.auto_reconnect,
             lan_discovery: settings.lan_discovery,
+            autostart: crate::autostart::is_enabled(),
         },
         data_dir: state.paths.dir.display().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),

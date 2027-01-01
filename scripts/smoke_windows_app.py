@@ -15,7 +15,9 @@ This launches `pastepigeon.exe` against a throwaway data directory, pairs a
   7. with auto-reconnect enabled and a remembered address, the app redials a
      trusted CLI host and receives an item from it without any manual action;
   8. with LAN discovery enabled, the app finds a trusted CLI host that answers
-     discovery probes (no remembered address) and connects to it on its own.
+     discovery probes (no remembered address) and connects to it on its own;
+  9. a normal launch shows a visible main window, while `--hidden` (what the
+     Windows startup entry uses) stays out of sight and still syncs.
 
 Requirements: Windows, an interactive desktop session, and built debug binaries:
     cargo build -p pigeon-cli
@@ -194,16 +196,65 @@ def write_settings(app_dir: Path, **overrides) -> None:
     )
 
 
-def start_app(app_dir: Path, log_path: Path) -> subprocess.Popen:
+def start_app(app_dir: Path, log_path: Path, *args: str) -> subprocess.Popen:
     env = os.environ.copy()
     env["PIGEON_DATA_DIR"] = str(app_dir)
     log = open(log_path, "w", encoding="utf-8")
     try:
         return subprocess.Popen(
-            [str(APP)], env=env, stdout=log, stderr=subprocess.STDOUT,
+            [str(APP), *args], env=env, stdout=log, stderr=subprocess.STDOUT,
         )
     finally:
         log.close()
+
+
+def visible_window_count(pid: int) -> int:
+    """Count visible, titled top-level app windows owned by `pid`.
+
+    Tauri/WRY create tiny untitled helper windows (`Tao Thread Event Target`,
+    IME windows) that report as visible; they are not user-facing windows.
+    """
+    import ctypes.wintypes as wt
+
+    user32 = ctypes.windll.user32
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    user32.EnumWindows.argtypes = [enum_proc, ctypes.c_void_p]
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_bool
+    user32.GetWindowThreadProcessId.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+    ]
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.RECT)]
+    count = 0
+
+    def callback(hwnd, _lparam):
+        nonlocal count
+        owner = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value != pid or not user32.IsWindowVisible(hwnd):
+            return True
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, 256)
+        rect = wt.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if title.value and rect.right - rect.left > 100 and rect.bottom - rect.top > 100:
+            count += 1
+        return True
+
+    user32.EnumWindows(enum_proc(callback), 0)
+    return count
+
+
+def wait_for_visible_window(proc: subprocess.Popen, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return False
+        if visible_window_count(proc.pid) > 0:
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def stop_app(proc: subprocess.Popen | None) -> None:
@@ -292,7 +343,8 @@ def main() -> int:
         logs.append(log1)
         app_proc = start_app(app_dir, log1)
         wait_for_port(app_port, app_proc)
-        print(f"[ok] PastePigeon desktop app is listening on 127.0.0.1:{app_port}")
+        assert wait_for_visible_window(app_proc), "main window was not shown on a normal launch"
+        print(f"[ok] PastePigeon desktop app is listening on 127.0.0.1:{app_port} (window shown)")
 
         # ---- 3. CLI -> app: encrypted send, stored + applied to Windows clipboard.
         payload = "smoke-from-cli-" + os.urandom(4).hex()
@@ -478,6 +530,42 @@ def main() -> int:
             f"Windows clipboard is {clip!r}, expected {discovered_payload!r}"
         )
         print("[ok] LAN discovery: app found the trusted CLI host and received an encrypted item")
+        stop_app(app_proc)
+        app_proc = None
+
+        # ---- 10. Hidden startup: `--hidden` is what the Windows startup entry
+        # stores. No visible window may appear, but sync must keep working.
+        hidden_port = free_port()
+        write_settings(
+            app_dir,
+            listen_port=hidden_port,
+            sync_paused=False,
+            auto_reconnect=False,
+            lan_discovery=False,
+            known_addrs={},
+        )
+        log5 = root / "app5.log"
+        logs.append(log5)
+        app_proc = start_app(app_dir, log5, "--hidden")
+        wait_for_port(hidden_port, app_proc)
+        time.sleep(2.0)
+        assert visible_window_count(app_proc.pid) == 0, (
+            "app launched with --hidden still showed a visible window"
+        )
+        hidden_payload = "hidden-startup-" + os.urandom(4).hex()
+        sent = subprocess.run(
+            [str(PIGEON), "--data-dir", str(cli_dir), "send",
+             f"127.0.0.1:{hidden_port}", "--device", host_id, "--text", hidden_payload],
+            capture_output=True, text=True, timeout=40,
+        )
+        assert sent.returncode == 0, sent.stdout + sent.stderr
+        assert "status=stored" in sent.stdout, sent.stdout
+        wait_for_history(app_dir, hidden_payload)
+        clip = wait_for_clipboard(hidden_payload)
+        assert clip == hidden_payload, (
+            f"Windows clipboard is {clip!r}, expected {hidden_payload!r}"
+        )
+        print("[ok] --hidden startup stayed out of sight and still synced an encrypted item")
         stop_app(app_proc)
         app_proc = None
 

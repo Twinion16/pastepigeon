@@ -1054,6 +1054,21 @@ function SettingsView({
     }
   };
 
+  const setAutostart = async (enabled: boolean) => {
+    try {
+      await api.setAutostart(enabled);
+      await refresh();
+      pushToast({
+        kind: "success",
+        message: enabled
+          ? "PastePigeon will start hidden in the tray when you sign in."
+          : "PastePigeon will no longer start when you sign in.",
+      });
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
   return (
     <div className="view settings-view">
       <section className="panel">
@@ -1094,6 +1109,35 @@ function SettingsView({
             <dd className="mono small wrap">{status.data_dir}</dd>
           </div>
         </dl>
+      </section>
+
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h3>Startup</h3>
+            <p>
+              Keep sync running from the moment you sign in. This writes a per-user entry for the
+              current executable under Windows&rsquo; startup apps; no administrator rights are
+              needed.
+            </p>
+          </div>
+        </div>
+        <div className="permission-list">
+          <label className="toggle-row">
+            <div>
+              <span>Start PastePigeon when I sign in</span>
+              <small>
+                Launches hidden in the tray, so no window pops up. Move the app and turn this off
+                and on again to refresh the stored path.
+              </small>
+            </div>
+            <input
+              type="checkbox"
+              checked={status.settings.autostart}
+              onChange={() => void setAutostart(!status.settings.autostart)}
+            />
+          </label>
+        </div>
       </section>
 
       <section className="panel">

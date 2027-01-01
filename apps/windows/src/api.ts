@@ -35,6 +35,10 @@ export async function setLanDiscovery(enabled: boolean): Promise<StatusDto> {
   return invoke<StatusDto>("set_lan_discovery", { enabled });
 }
 
+export async function setAutostart(enabled: boolean): Promise<StatusDto> {
+  return invoke<StatusDto>("set_autostart", { enabled });
+}
+
 export async function openPairing(ttlSecs?: number): Promise<StatusDto> {
   return invoke<StatusDto>("open_pairing", { ttlSecs: ttlSecs ?? null });
 }

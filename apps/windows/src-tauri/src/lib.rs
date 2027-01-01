@@ -4,6 +4,7 @@
 //! sessions, the local clipboard history and the Windows clipboard itself.
 //! The React frontend only renders snapshots and invokes the commands below.
 
+mod autostart;
 mod clipboard;
 mod commands;
 mod dto;
@@ -26,6 +27,14 @@ pub fn run() {
             app.manage(state);
 
             setup_tray(app)?;
+            // The main window starts hidden (tauri.conf.json) so the startup
+            // entry can launch straight into the tray with `--hidden`.
+            let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+            if !start_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                }
+            }
             clipboard::spawn_watcher(handle.clone());
             if let Some(listener) = listener {
                 net::spawn_listener(handle.clone(), listener);
@@ -50,6 +59,7 @@ pub fn run() {
             commands::set_sync_paused,
             commands::set_auto_reconnect,
             commands::set_lan_discovery,
+            commands::set_autostart,
             commands::open_pairing,
             commands::close_pairing,
             commands::respond_pairing,

@@ -97,6 +97,14 @@ pub fn set_lan_discovery(state: State<'_, AppState>, enabled: bool) -> Result<St
     Ok(build_status(&state))
 }
 
+/// Add or remove the per-user Windows startup entry. The entry starts the app
+/// hidden in the tray (`--hidden`).
+#[tauri::command]
+pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<StatusDto, String> {
+    crate::autostart::set_enabled(enabled)?;
+    Ok(build_status(&state))
+}
+
 #[tauri::command]
 pub fn open_pairing(
     state: State<'_, AppState>,

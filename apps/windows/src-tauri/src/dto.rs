@@ -72,6 +72,8 @@ pub struct SettingsDto {
     pub sync_paused: bool,
     pub auto_reconnect: bool,
     pub lan_discovery: bool,
+    /// Read from the Windows Run registry key, not from `settings.json`.
+    pub autostart: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
