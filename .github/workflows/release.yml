@@ -133,7 +133,7 @@ jobs:
             |---|---|
             | `PastePigeon-Windows-x64-setup.exe` | Windows 10/11 installer (per-user, includes the tray app; WebView2 runtime required, built into Windows 11) |
             | `PastePigeon-Windows-x64-portable.exe` | The desktop app as a single portable executable (no installer) |
-            | `pigeon-cli-Windows-x64.exe` | Headless `pigeon` node for Windows (`host`, `join`, `send`, `info`, `devices`, `history`) |
+            | `pigeon-cli-Windows-x64.exe` | Headless `pigeon` node for Windows (`host`, `join`, `send`, `discover`, `info`, `devices`, `history`) |
             | `pigeon-cli-linux-x64` | Headless `pigeon` node for Linux |
             | `SHA256SUMS.txt` | SHA-256 checksums for the files above |
 
@@ -142,14 +142,15 @@ jobs:
             ## What is in this preview
 
             - End-to-end encrypted clipboard text sync over your local network using Noise XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) with one-time QR/link pairing and 6-digit SAS approval on both devices.
-            - Windows tray app: real Windows clipboard capture, searchable history (pins, favourites, collections, retention), per-device permissions, quick send, pause sync, auto-reconnect to remembered trusted devices.
+            - Windows tray app: real Windows clipboard capture, searchable history (pins, favourites, collections, retention), per-device permissions, quick send, pause sync, auto-reconnect to remembered trusted devices and automatic LAN discovery of trusted devices.
+            - LAN discovery (UDP broadcast probe/announce on port 47824, opt-out in Settings): announcements are unauthenticated hints only — they carry the device id, display name and listen port, never clipboard data. Connections always use the pinned-key Noise XX handshake, so a spoofed announcement cannot create an unauthenticated session.
             - Sensitive-content blocking by default (heuristics for passwords, OTPs, API tokens, private keys, payment cards), manual Quick send still allowed.
-            - Headless `pigeon` CLI for real protocol testing and scripting.
+            - Headless `pigeon` CLI for real protocol testing and scripting, including `pigeon discover` and `pigeon send --discover` (hosts answer probes only with `host --discover`).
             - Android: local-history scaffold only — **no sync transport yet**. iOS/macOS: not started.
 
             ## Known limitations
 
-            - LAN/VPN only; no NAT traversal, relay, mDNS discovery or offline delivery.
+            - LAN/VPN only; LAN discovery is a broadcast hint on the local subnet (no mDNS or cross-subnet discovery); no NAT traversal, relay or offline delivery.
             - Text only; images and files are not supported yet.
             - Identity, trust store and history are plain JSON in `%APPDATA%\com.pastepigeon.desktop` (protected by your Windows account, not app-level encryption). Use full-disk encryption.
             - Sensitive-content detection is a best-effort heuristic, not a guarantee.

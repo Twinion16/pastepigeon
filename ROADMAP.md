@@ -46,7 +46,7 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - ✅ MIT license, README, protocol spec, ADR, roadmap, security policy, contributing guide.
 - ✅ GitHub Actions workflow: Rust fmt/clippy/test + E2E smoke, Windows Tauri check, Android build job.
 - ✅ Repository pushed to GitHub and CI verified green (Rust, Windows Tauri and Android debug APK jobs all passed).
-- ✅ Automated release workflow (`.github/workflows/release.yml`): tagged pushes build the Windows NSIS installer, portable exe, Windows and Linux CLI, generate `SHA256SUMS.txt` and publish to GitHub Releases. First release published: [`v0.1.0-alpha.1`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.1) (unsigned pre-release, all five assets attached).
+- ✅ Automated release workflow (`.github/workflows/release.yml`): tagged pushes build the Windows NSIS installer, portable exe, Windows and Linux CLI, generate `SHA256SUMS.txt` and publish to GitHub Releases. Previews published: [`v0.1.0-alpha.1`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.1) and [`v0.1.0-alpha.2`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.2) (unsigned pre-releases, all five assets attached; alpha.2 adds LAN discovery).
 - ⬜ Authenticode code-signing for Windows binaries, signed Android release builds and an automated update mechanism.
 
 ## Phase 5 — Android app 🟡 (scaffold)
