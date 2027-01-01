@@ -34,7 +34,8 @@ docs/
   research/             Clean-room competitor teardown (SlightDrop 0.9.5)
   protocol/             Clipboard sync protocol specification
   adr/                  Architecture decision records
-.github/workflows/      CI (Rust fmt/clippy/test; Android build when SDK available)
+scripts/                E2E smoke tests (CLI, real Windows app), icon generator
+.github/workflows/      CI: Rust fmt/clippy/test + E2E, Windows app build, Android debug APK
 ```
 
 ## What works today
@@ -43,9 +44,13 @@ See [`ROADMAP.md`](ROADMAP.md) for the milestone checklist. At the time of writi
 
 - Protocol specification and security model: [`docs/protocol/clipboard-sync.md`](docs/protocol/clipboard-sync.md)
 - Clean-room SlightDrop teardown: [`docs/research/slightdrop-teardown.md`](docs/research/slightdrop-teardown.md)
-- `pigeon-core` Rust crate: clipboard item model, BLAKE3 content hashing, sensitive-content heuristics, Noise XX encrypted channel, 6-digit SAS, trusted-device store, history store, sync engine with loop prevention.
-- `pigeon` CLI: headless node that can act as a pairing host or joining device over a LAN TCP link and exchange clipboard items with real end-to-end encryption.
-- Windows app: Tauri 2 tray utility with Windows clipboard monitoring, pairing, device list and clipboard history. (Build instructions below.)
+- `pigeon-core` Rust crate: clipboard item model, BLAKE3 content hashing, sensitive-content heuristics, Noise XX encrypted channel, 6-digit SAS, trusted-device store, history store, sync engine with loop prevention. 40 unit tests.
+- `pigeon` CLI: headless node that can act as a pairing host or joining device over a LAN TCP link and exchange clipboard items with real end-to-end encryption. Covered by the two-process `scripts/e2e_smoke.py`.
+- Windows app: Tauri 2 tray utility with real Windows clipboard monitoring, QR pairing with 6-digit SAS approval, device list with per-device permissions, clipboard history, quick send and settings. Verified locally with `scripts/smoke_windows_app.py` (real app + real Windows clipboard + CLI peer).
+- Android app: **scaffold only** — local-only history, foreground capture, Share Sheet text target, no sync transport yet. See [`apps/android/README.md`](apps/android/README.md).
+- iOS: **not started**; native SwiftUI client requires a Mac with Xcode. See [`apps/ios/README.md`](apps/ios/README.md).
+
+**Not implemented yet:** image and file transfer, background sync discovery/reconnect, NAT traversal/relay, Android/iOS sync transport, encryption at rest, signed release installers. The UI shows these honestly rather than faking them.
 
 ## Design in one minute
 
@@ -56,8 +61,8 @@ See [`ROADMAP.md`](ROADMAP.md) for the milestone checklist. At the time of writi
 | Trust | Trusted devices stored locally with per-device permissions (`clipboard_sync`, `auto_apply`, `receive_files`) |
 | Transport | Length-prefixed Noise messages over TCP on the local network now; remote P2P / relay later |
 | Sync | Immutable clipboard items (`id`, `origin_device`, content hash); echo suppression and dedupe by item id + hash window |
-| History | Local store with search, filters, pin, favourite, retention and device-of-origin metadata |
-| Platform limits | Windows full monitoring; Android foreground/Share Sheet/quick settings + optional IME later; iOS Share Sheet + explicit pasteboard actions; macOS later |
+| History | Local store with search, filters, pin, favourite, collections, retention and device-of-origin metadata |
+| Platform limits | Windows full monitoring; Android foreground capture + Share Sheet (no background clipboard reads on Android 10+); iOS Share Sheet + explicit pasteboard actions; macOS later |
 
 ### Security notes
 
@@ -73,23 +78,31 @@ See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities.
 ### Rust core and CLI
 
 ```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p pigeon-cli -- --help
+cargo build -p pigeon-cli
+python scripts/e2e_smoke.py
 ```
 
-Two-process local demo (after `cargo build -p pigeon-cli`):
+`pigeon --help` lists every command (`info`, `devices`, `forget`, `history`, `host`, `join`, `send`). Two-process local demo in PowerShell terminals (the `--yes` flag auto-approves the SAS code for demos; omit it to confirm the 6-digit code manually on each side):
 
 ```powershell
-# Terminal 1 — host (Windows PC role)
-pigeon host --name "My PC" --listen 0.0.0.0:47823
+# Terminal 1 — host (Windows PC role); prints PAIRING_URI=...
+.\target\debug\pigeon.exe host --pair --name "My PC" --bind 127.0.0.1:47823
 
 # Terminal 2 — join using the URI printed by the host
-pigeon join "pastepigeon://pair?..."
+.\target\debug\pigeon.exe join "pastepigeon://pair?..." --name "Demo node" --send "hello from the guest"
+
+# Later, send to the trusted host again (use the host's device id from `pigeon devices`)
+.\target\debug\pigeon.exe send 127.0.0.1:47823 --device <host-device-id> --text "trusted reconnect"
 ```
+
+By default the CLI stores data in `%APPDATA%\PastePigeon` (or `$HOME/.local/share/pastepigeon`); pass `--data-dir <path>` or set `PIGEON_DATA_DIR` to keep demos isolated.
 
 ### Windows app (Tauri 2)
 
-Requirements: Rust (MSVC toolchain), Node.js 20+, WebView2 Runtime (built into Windows 11).
+Requirements: Rust (MSVC toolchain + Visual Studio C++ Build Tools), Node.js 20+, WebView2 Runtime (built into Windows 11).
 
 ```powershell
 cd apps/windows
@@ -97,19 +110,36 @@ npm install
 npm run tauri build      # or: npm run tauri dev
 ```
 
-`cargo build -p pastepigeon-windows` compiles the Rust backend without bundling.
+For a fast debug build without bundling, build the frontend first (`npm install && npm run build`) so `../dist` exists, then:
 
-### Android app
+```powershell
+cargo build --manifest-path apps/windows/src-tauri/Cargo.toml
+```
 
-Source and Gradle configuration live in `apps/android/`. Building requires JDK 17 and the Android SDK (platform 35). The local Windows machine used for the initial commit did not have the Android toolchain installed, so Android has not been compiled locally yet; CI is wired to compile it.
+The default debug binary is `apps/windows/src-tauri/target/debug/pastepigeon.exe`. To run it in the foreground with a console log and an isolated data folder:
+
+```powershell
+$env:PIGEON_DATA_DIR = "$env:TEMP\pigeon-dev"
+.\apps\windows\src-tauri\target\debug\pastepigeon.exe
+```
+
+Setting `PIGEON_DATA_DIR` is optional and useful for throwaway test profiles (the smoke test uses it); debug builds print `pastepigeon:` status lines to stdout/stderr, never clipboard contents. `python scripts/smoke_windows_app.py` runs the real app against a seeded identity and verifies encrypted send/receive, clipboard write, local capture, history, sensitive blocking and loop prevention.
+
+### Android app (scaffold)
+
+Source and Gradle configuration live in [`apps/android/`](apps/android/README.md). Building requires JDK 17, Android SDK platform 35 and Gradle 8.9+. The Windows machine used for this scaffold had no JDK/Android SDK installed, so Android has not been compiled locally; the CI `android` job builds `assembleDebug` and uploads the APK. The app currently offers local-only history and no sync transport (no `INTERNET` permission).
+
+### iOS (planned)
+
+[`apps/ios/README.md`](apps/ios/README.md) describes the intended native SwiftUI client. It requires macOS and Xcode and is not started.
 
 ## Honest platform limitations
 
 | Platform | Clipboard monitoring | What PastePigeon does |
 |---|---|---|
-| Windows | Full (clipboard sequence number / listener) | Automatic capture, dedupe, sync, history |
-| Android 10+ | Foreground only for third-party apps | Capture while the app is open, Share Sheet target, "Send copied item" action; notification tap-to-copy on receive; Quick Settings tile; IME is investigated as an optional companion |
-| iOS | No reliable background pasteboard reading; pasteboard privacy prompts | Native app with Share Sheet extension and explicit "Copy from PastePigeon" actions; never claims background sync |
+| Windows | Full (`GetClipboardSequenceNumber` polling) | Automatic capture, dedupe, encrypted sync, history, quick send, tray operation |
+| Android 10+ | Foreground only for third-party apps | Scaffold today: capture on app resume / button tap, Share Sheet text target, local history. Planned: sync via shared core, notification tap-to-copy on receive |
+| iOS | No reliable background pasteboard reading; pasteboard privacy prompts | Planned native app with Share Extension and explicit pasteboard actions; never claims background sync |
 | macOS | Full (future) | Planned after Windows/Android/iOS |
 
 ## License

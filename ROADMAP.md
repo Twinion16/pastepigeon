@@ -1,0 +1,89 @@
+# PastePigeon roadmap
+
+This roadmap tracks the phases from the original project brief. Status reflects what is **actually in the repository and verified**, not aspirations.
+
+**Legend:** ✅ done · 🟡 in progress / partial · ⬜ not started · ⏸ blocked on hardware/tooling
+
+**MVP definition:** Windows + Android text sync with QR/link pairing, mutual 6-digit SAS confirmation, encrypted transport, shared clipboard history and per-device permissions.
+
+---
+
+## Phase 0 — Research and clean-room teardown ✅
+
+- Reverse-engineered SlightDrop 0.9.5 with REA plus static fallbacks; artifacts kept outside the repository.
+- Published the clean-room teardown and lessons learned: [`docs/research/slightdrop-teardown.md`](docs/research/slightdrop-teardown.md).
+- Decided what to adopt conceptually (visible SAS, manual `IP:port` fallback, foreground-only Android honesty, clear warnings) and what to do differently (our own protocol, no unencrypted mode, clipboard history as a first-class feature, native clients on all platforms, MIT/open source).
+
+## Phase 1 — Protocol and shared Rust core ✅
+
+- `crates/pigeon-core`: clipboard item model, BLAKE3 content hashing and classification, on-device sensitive-content heuristics, Noise XX handshake (`snow`), 6-digit SAS, pairing URI/QR payload, encrypted framed sessions, trust store with per-device permissions, local history store (search, filters, pin, favourite, collections, retention, capacity), loop-safe `SyncEngine`.
+- Protocol specification: [`docs/protocol/clipboard-sync.md`](docs/protocol/clipboard-sync.md).
+- 40 unit tests covering crypto/SAS, pairing, admission rules, loop prevention, dedupe, sensitive blocking, history, trust and identity.
+
+## Phase 2 — Headless reference node and end-to-end tests ✅
+
+- `crates/pigeon-cli` (`pigeon`): real protocol participant with `info`, `devices`, `forget`, `history`, `host`, `join`, `send`.
+- `scripts/e2e_smoke.py`: two-process tests over real TCP covering pairing + SAS + encrypted exchange, trusted reconnect without pairing, sensitive blocking on both devices, and rejection of untrusted devices.
+
+## Phase 3 — Windows desktop app ✅ (v0.1 scope)
+
+- `apps/windows`: Tauri 2 tray utility with a Rust backend and React/TypeScript UI.
+- Real Windows clipboard integration (`windows-sys`, Unicode text, `GetClipboardSequenceNumber` polling every 350 ms, retry-on-busy open, ownership transfer on write).
+- Pairing view with QR code (generated in the backend) + copyable link, one-time pairing window, live countdown; approval modal with 6-digit SAS; pairing requests bring the hidden window to the front.
+- Devices view: trusted devices, online status, per-device permissions (`clipboard_sync`, `auto_apply`, `receive_files` reserved), manual connect by `IP:port` for trusted devices, forget device (closes live session).
+- Clipboard view: searchable history with kind/source/collection filters, pin, favourite, collections, delete, copy back to clipboard, clear unpinned; "From &lt;device&gt;" provenance; every action persisted to `history.json`.
+- Quick send (manual, bypasses sensitive block/dedupe) over live encrypted sessions.
+- Settings: device name, sensitive policy (`block` default / `allow`), retention days, listen status with honest error banner, data folder and version info.
+- Tray: Open, Pair a device…, Quit; closing the window hides it so sync keeps running.
+- Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo check`, `cargo clippy -- -D warnings`, debug build; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block).
+- Not in this phase: installer signing / release artifacts, OS autostart toggle, mDNS discovery, auto-reconnect to known devices.
+
+## Phase 4 — Open-source project hygiene and CI 🟡
+
+- ✅ MIT license, README, protocol spec, ADR, roadmap, security policy, contributing guide.
+- ✅ GitHub Actions workflow: Rust fmt/clippy/test + E2E smoke, Windows Tauri check, Android build job.
+- 🟡 Repository pushed to GitHub and CI verified green (checked right after the first push).
+- ⬜ Signed Windows release builds and automated release pipeline.
+
+## Phase 5 — Android app 🟡 (scaffold)
+
+- `apps/android`: Kotlin + Jetpack Compose project (Gradle Kotlin DSL, Material 3, `minSdk 26`, `targetSdk 35`).
+- Implemented in the scaffold: foreground-only clipboard capture (explicit "Capture clipboard" action and lifecycle-resume refresh while the app is visible), `ACTION_SEND` share target for text, local history stored on-device, sensitive-content warning via a conservative local check, and an honest "Device sync — not available yet in this build" status panel.
+- Not implemented yet: pairing/crypto transport on Android. The intended path is binding `pigeon-core` (Rust) through JNI so sync policy and cryptography stay single-sourced; this requires the Android NDK toolchain and a dedicated milestone.
+- ⏸ Not compiled locally (no JDK/Android SDK on the original workstation); the CI `android` job compiles the debug APK.
+
+## Phase 6 — MVP: Windows + Android text sync ⬜
+
+- Android transport using `pigeon-core`: QR scanning screen, pairing link import, SAS approval, encrypted LAN sessions, trusted-device store, permissions, quick send.
+- Cross-platform test matrix: Windows host ↔ Android guest and Android host ↔ Windows guest; Android ↔ CLI reference tests.
+- First tagged MVP release (Windows installer + Android APK, unsigned preview builds).
+
+## Phase 7 — Images and cross-file transfer ⬜
+
+- Image clipboard support where the OS allows it (size cap, memory-only for images), respecting the existing opt-in/permissions model.
+- Chunked, resumable file transfer over the existing encrypted sessions: offer → approval → chunked transfer with integrity check → staged local file, honoring `receive_files`; never trust remote paths. A Bubble Drop–style quick-share surface can be layered on top once transfer is solid.
+- Protocol extension documented before implementation. (The UI currently shows file transfer as disabled / coming later rather than faking it.)
+
+## Phase 8 — Beyond the LAN ⬜
+
+- Rendezvous/signalling so paired devices on different networks can establish direct connections (NAT traversal), with a relay fallback that only forwards end-to-end encrypted frames.
+- No server ever stores clipboard contents or history; relay is opt-in and clearly explained.
+
+## Phase 9 — iOS + macOS, polish and 1.0 ⏸/⬜
+
+- ⏸ Native iOS app (SwiftUI) and macOS client need a Mac with Xcode; placeholder notes live in [`apps/ios/README.md`](apps/ios/README.md). iOS will use Share Extension and explicit pasteboard actions, never claiming background clipboard access.
+- ⬜ Shared-core FFI for Swift (or a documented wire-compatible implementation validated against the CLI).
+- ⬜ Encryption at rest for history/identity using OS keystores, clipboard sync pause toggle, auto-reconnect, accessibility/localization pass, performance and battery polish, independent security review, 1.0 release.
+
+---
+
+## Known limitations in the current code (honest list)
+
+- Protocol v1 is LAN/VPN only; no discovery, no relay, no offline delivery (items are sent to currently connected peers only).
+- Windows app does not persist clipboard across restarts; history only contains items captured while the app ran (plus synced items).
+- Clipboard support is text only (no images or files).
+- Identity keys, trust store and history are plain JSON protected by OS account/disk permissions, not application-level encryption.
+- Sensitive-content detection is heuristic and best effort; it can miss secrets and can flag benign text. Manual Quick send is intentionally not blocked.
+- Auto-apply replaces the local clipboard without an extra confirmation prompt when the device permission `auto_apply` is on (the default); users can turn it off per device so received items only land in history.
+- Android app is a scaffold without sync transport; iOS/macOS are not started.
+- No independent security audit; pre-release builds are not recommended for highly sensitive data.
