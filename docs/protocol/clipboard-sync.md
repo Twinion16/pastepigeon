@@ -287,7 +287,7 @@ All files are UTF-8 JSON in the platform data directory (Windows app: `%APPDATA%
 - `identity.json` — `version`, `private_key` (base64url), `public_key`, `name`, `platform`.
 - `trust.json` — `version`, `devices[]` with `device_id`, `name`, `platform`, `static_public_key`, `paired_at_ms`, `last_seen_at_ms`, `permissions`.
 - `history.json` — `version`, `max_entries`, `entries[]` with `item`, `source` (`local` or `remote { device_id, device_name }`), `received_at_ms`, `pinned`, `favorite`, `collection`.
-- `settings.json` (Windows app) — `listen_port`, `sensitive_policy`, `retention_days` (`0` = keep forever), `sync_paused`, `auto_reconnect`, `known_addrs` (`device_id → IP:port` remembered from successful connections; never transmitted to peers).
+- `settings.json` (Windows app) — `listen_port`, `sensitive_policy`, `retention_days` (`0` = keep forever), `sync_paused`, `auto_reconnect`, `known_addrs` (`device_id → IP:port` remembered from successful connections; never transmitted to peers), `lan_discovery` (default `true`), `discovery_port` (default `47824`; `0` disables discovery).
 
 History metadata (pins, favourites, collections) is local-only and never transmitted. History is never synced as a whole; only individual items travel. Retention removes unpinned, non-favourite entries older than the configured age; capacity keeps the newest entries and protects pinned/favourite entries.
 
@@ -335,5 +335,28 @@ Note that `MAX_MESSAGE_BYTES` applies to the JSON message as a whole, so a 64 Ki
 | Clipboard echo loops | Applied items prime the clipboard hash before the OS write; duplicate/unchanged classification stops rebroadcast |
 | Secrets accidentally copied | On-device sensitive-content heuristics block automatic storage/sync by default; users can still manual-send deliberately |
 | Copies of secrets from the peer's history | Not solved in v1: all trusted clipboard items in history are stored as plain JSON on disk (see `SECURITY.md`) |
+| Spoofed LAN discovery announcement | Announcements are unauthenticated hints only: the device id must already be in the trust store, the datagram's source IP is used as the peer address, and the connection must pass the pinned-key Noise XX handshake. Spoofing can cause a failed connection attempt, never an unauthenticated session. Responders rate-limit replies per source IP. |
+| LAN information disclosure via discovery | Probes contain no identifiers or clipboard data. Announcements contain only the device id (a public-key fingerprint), the user-chosen display name and the TCP listen port, are sent only in response to a probe, and can be disabled (CLI hosts opt in with `--discover`; the Windows app has a `lan_discovery` setting). |
 
 Residual risks and known limitations are listed in [`SECURITY.md`](../../SECURITY.md).
+
+---
+
+## 13. LAN discovery (v1, hint only)
+
+Discovery helps already-paired devices find each other on the local network without typing `IP:port`. It is **not** an authenticated channel and must never carry clipboard items, keys, pairing tokens or permissions.
+
+- Transport: UDP, default port `47824` (configurable). A responder binds `0.0.0.0:<discovery_port>`; browsers bind an ephemeral local UDP port and enable broadcast.
+- Probe (browser → `255.255.255.255:<discovery_port>`): the exact 24-byte ASCII payload `PASTEPIGEON_DISCOVER_V1`. Probes are repeated every ~600 ms by `pigeon discover` / `send --discover` and every reconnect round (~6 s) by the Windows app while auto-reconnect and LAN discovery are enabled.
+- Announcement (responder → probe's source address and port): ASCII prefix `PASTEPIGEON_ANNOUNCE_V1 ` followed by a compact JSON object:
+
+  ```json
+  {"v":1,"protocol":"pastepigeon/1","device_id":"<32 lowercase hex>","name":"<display name>","port":47823}
+  ```
+
+  `device_id` is the device's 128-bit fingerprint (identifying hint only, not an authenticator); `name` is sanitised to the same 64-character display limit as elsewhere; `port` is the TCP listen port on which the responder accepts PastePigeon sessions. Datagrams larger than 512 bytes are invalid.
+- Responders answer only to the exact probe, only while they have a bound TCP listener and discovery enabled, and at most once per ~750 ms per source IP (reply throttling bounds reflection/amplification).
+- Browsers accept an announcement only if `v == 1`, `protocol == "pastepigeon/1"`, `device_id` is 32 lowercase hex characters and not their own id, and `port != 0`. The peer address is always the UDP datagram's source IP combined with the announced TCP `port`; an announcement cannot redirect the browser to a third-party IP. Browsers keep only device ids present in the local trust store.
+- Any resulting connection is a normal trusted reconnect (`connect_trusted`, Noise XX with the pinned static key, `pairing_token: null`). Browsers rate-limit connection attempts per device (Windows app: at most one attempt per device per 20 s) and fall back to the remembered address in `settings.json` when no announcement arrives.
+- Privacy and availability: probes are anonymous; responders reveal their device id, display name and listen port to anyone on the same broadcast domain who probes. `lan_discovery` can be turned off in the Windows app; a CLI host answers probes only with `--discover`. Broadcast is limited to the local broadcast domain and may be blocked by network policy; discovery is an optimisation, not a requirement for manual connects.
+- Encoding rules follow the rest of protocol v1: the literal prefix and JSON schema are versioned independently (`v`, `protocol`) so a future discovery version can coexist or replace this one.

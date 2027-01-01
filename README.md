@@ -28,14 +28,14 @@ apps/
   android/              Android app (Kotlin + Jetpack Compose)
   ios/                  Native iOS companion (SwiftUI, planned — requires macOS/Xcode)
 crates/
-  pigeon-core/          Shared Rust core: model, crypto, pairing, protocol, history, sync
+  pigeon-core/          Shared Rust core: model, crypto, pairing, protocol, history, sync, discovery
   pigeon-cli/           Headless node / `pigeon` CLI for real two-process testing
 docs/
   research/             Clean-room competitor teardown (SlightDrop 0.9.5)
   protocol/             Clipboard sync protocol specification
   adr/                  Architecture decision records
 scripts/                E2E smoke tests (CLI, real Windows app), icon generator
-.github/workflows/      CI: Rust fmt/clippy/test + E2E, Windows app build, Android debug APK
+.github/workflows/      CI (Rust fmt/clippy/test + E2E, Windows app, Android APK) and tagged releases
 ```
 
 ## What works today
@@ -44,14 +44,14 @@ See [`ROADMAP.md`](ROADMAP.md) for the milestone checklist. At the time of writi
 
 - Protocol specification and security model: [`docs/protocol/clipboard-sync.md`](docs/protocol/clipboard-sync.md)
 - Clean-room SlightDrop teardown: [`docs/research/slightdrop-teardown.md`](docs/research/slightdrop-teardown.md)
-- `pigeon-core` Rust crate: clipboard item model, BLAKE3 content hashing, sensitive-content heuristics, Noise XX encrypted channel, 6-digit SAS, trusted-device store, history store, sync engine with loop prevention. 40 unit tests.
-- `pigeon` CLI: headless node that can act as a pairing host or joining device over a LAN TCP link and exchange clipboard items with real end-to-end encryption. Covered by the two-process `scripts/e2e_smoke.py`.
-- Windows app: Tauri 2 tray utility with real Windows clipboard monitoring, QR pairing with 6-digit SAS approval, device list with per-device permissions, clipboard history, quick send, pause-sync toggle and auto-reconnect to remembered trusted devices. Verified locally with `scripts/smoke_windows_app.py` (real app + real Windows clipboard + CLI peer, including paused sync and auto-reconnect).
-- **Preview downloads:** unsigned Windows installer, portable exe and CLI builds are published on the [Releases page](https://github.com/Twinion16/pastepigeon/releases).
+- `pigeon-core` Rust crate: clipboard item model, BLAKE3 content hashing, sensitive-content heuristics, Noise XX encrypted channel, 6-digit SAS, trusted-device store, history store, sync engine with loop prevention, and LAN discovery for trusted devices. 46 unit tests.
+- `pigeon` CLI: headless node that can act as a pairing host or joining device over a LAN TCP link and exchange clipboard items with real end-to-end encryption. Supports LAN discovery (`pigeon discover`, `pigeon send --discover`). Covered by the two-process `scripts/e2e_smoke.py`.
+- Windows app: Tauri 2 tray utility with real Windows clipboard monitoring, QR pairing with 6-digit SAS approval, device list with per-device permissions, clipboard history, quick send, pause-sync toggle, auto-reconnect to remembered trusted devices, and automatic connection to trusted devices found via LAN discovery. Verified locally with `scripts/smoke_windows_app.py` (real app + real Windows clipboard + CLI peer, including paused sync, remembered-address auto-reconnect and LAN discovery).
+- **Preview downloads:** unsigned Windows installer, portable exe and CLI builds are published on the [Releases page](https://github.com/Twinion16/pastepigeon/releases). The first preview is [`v0.1.0-alpha.1`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.1).
 - Android app: **scaffold only** — local-only history, foreground capture, Share Sheet text target, no sync transport yet. See [`apps/android/README.md`](apps/android/README.md).
 - iOS: **not started**; native SwiftUI client requires a Mac with Xcode. See [`apps/ios/README.md`](apps/ios/README.md).
 
-**Not implemented yet:** image and file transfer, LAN discovery (mDNS), NAT traversal/relay, Android/iOS sync transport, encryption at rest, signed release installers. The UI shows these honestly rather than faking them.
+**Not implemented yet:** image and file transfer, mDNS/service-record discovery (a lightweight UDP broadcast probe/announce is implemented instead), NAT traversal/relay, Android/iOS sync transport, encryption at rest, signed release installers. The UI shows these honestly rather than faking them.
 
 ## Design in one minute
 
@@ -60,7 +60,7 @@ See [`ROADMAP.md`](ROADMAP.md) for the milestone checklist. At the time of writi
 | Crypto | Noise XX handshake (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) via `snow`; static X25519 device identity |
 | Pairing | QR/link payload with host address + one-time token + host static public key; both screens show a 6-digit SAS derived from the Noise handshake hash |
 | Trust | Trusted devices stored locally with per-device permissions (`clipboard_sync`, `auto_apply`, `receive_files`) |
-| Transport | Length-prefixed Noise messages over TCP on the local network now; remote P2P / relay later |
+| Transport | Length-prefixed Noise messages over TCP on the local network now, plus UDP broadcast discovery (hint only, never trusted); remote P2P / relay later |
 | Sync | Immutable clipboard items (`id`, `origin_device`, content hash); echo suppression and dedupe by item id + hash window |
 | History | Local store with search, filters, pin, favourite, collections, retention and device-of-origin metadata |
 | Platform limits | Windows full monitoring; Android foreground capture + Share Sheet (no background clipboard reads on Android 10+); iOS Share Sheet + explicit pasteboard actions; macOS later |
@@ -86,17 +86,22 @@ cargo build -p pigeon-cli
 python scripts/e2e_smoke.py
 ```
 
-`pigeon --help` lists every command (`info`, `devices`, `forget`, `history`, `host`, `join`, `send`). Two-process local demo in PowerShell terminals (the `--yes` flag auto-approves the SAS code for demos; omit it to confirm the 6-digit code manually on each side):
+`pigeon --help` lists every command (`info`, `devices`, `forget`, `history`, `host`, `join`, `send`, `discover`). Two-process local demo in PowerShell terminals (the `--yes` flag auto-approves the SAS code for demos; omit it to confirm the 6-digit code manually on each side):
 
 ```powershell
 # Terminal 1 — host (Windows PC role); prints PAIRING_URI=...
-.\target\debug\pigeon.exe host --pair --name "My PC" --bind 127.0.0.1:47823
+# Add --discover to answer LAN discovery probes on UDP 47824.
+.\target\debug\pigeon.exe host --pair --name "My PC" --bind 127.0.0.1:47823 --discover
 
 # Terminal 2 — join using the URI printed by the host
 .\target\debug\pigeon.exe join "pastepigeon://pair?..." --name "Demo node" --send "hello from the guest"
 
 # Later, send to the trusted host again (use the host's device id from `pigeon devices`)
 .\target\debug\pigeon.exe send 127.0.0.1:47823 --device <host-device-id> --text "trusted reconnect"
+
+# Or find the trusted host on the local network and send without typing its address
+.\target\debug\pigeon.exe discover
+.\target\debug\pigeon.exe send --discover --device <host-device-id> --text "found you"
 ```
 
 By default the CLI stores data in `%APPDATA%\PastePigeon` (or `$HOME/.local/share/pastepigeon`); pass `--data-dir <path>` or set `PIGEON_DATA_DIR` to keep demos isolated.
@@ -124,11 +129,11 @@ $env:PIGEON_DATA_DIR = "$env:TEMP\pigeon-dev"
 .\apps\windows\src-tauri\target\debug\pastepigeon.exe
 ```
 
-Setting `PIGEON_DATA_DIR` is optional and useful for throwaway test profiles (the smoke test uses it); debug builds print `pastepigeon:` status lines to stdout/stderr, never clipboard contents. `python scripts/smoke_windows_app.py` runs the real app against a seeded identity and verifies encrypted send/receive, clipboard write, local capture, history, sensitive blocking, loop prevention, paused sync and auto-reconnect to a trusted CLI host.
+Setting `PIGEON_DATA_DIR` is optional and useful for throwaway test profiles (the smoke test uses it); debug builds print `pastepigeon:` status lines to stdout/stderr, never clipboard contents. `python scripts/smoke_windows_app.py` runs the real app against a seeded identity and verifies encrypted send/receive, clipboard write, local capture, history, sensitive blocking, loop prevention, paused sync, auto-reconnect using a remembered address, and automatic connection to a trusted CLI host that answers LAN discovery probes.
 
 ### Releases
 
-Pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the NSIS installer, a portable Windows executable, the `pigeon` CLI for Windows and Linux, generates `SHA256SUMS.txt` and publishes a GitHub Release. Pre-release builds are unsigned; verify checksums and read [`SECURITY.md`](SECURITY.md) before using them with sensitive data.
+Pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the NSIS installer, a portable Windows executable, the `pigeon` CLI for Windows and Linux, generates `SHA256SUMS.txt` and publishes a GitHub Release. Pre-release builds are unsigned; verify checksums and read [`SECURITY.md`](SECURITY.md) before using them with sensitive data. See the [Releases page](https://github.com/Twinion16/pastepigeon/releases) for downloads.
 
 ### Android app (scaffold)
 

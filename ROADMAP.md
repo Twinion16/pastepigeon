@@ -16,14 +16,14 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 
 ## Phase 1 — Protocol and shared Rust core ✅
 
-- `crates/pigeon-core`: clipboard item model, BLAKE3 content hashing and classification, on-device sensitive-content heuristics, Noise XX handshake (`snow`), 6-digit SAS, pairing URI/QR payload, encrypted framed sessions, trust store with per-device permissions, local history store (search, filters, pin, favourite, collections, retention, capacity), loop-safe `SyncEngine`.
+- `crates/pigeon-core`: clipboard item model, BLAKE3 content hashing and classification, on-device sensitive-content heuristics, Noise XX handshake (`snow`), 6-digit SAS, pairing URI/QR payload, encrypted framed sessions, trust store with per-device permissions, local history store (search, filters, pin, favourite, collections, retention, capacity), loop-safe `SyncEngine`, and unauthenticated-hint-only LAN discovery (UDP broadcast probe/announce, trust-filtered).
 - Protocol specification: [`docs/protocol/clipboard-sync.md`](docs/protocol/clipboard-sync.md).
-- 40 unit tests covering crypto/SAS, pairing, admission rules, loop prevention, dedupe, sensitive blocking, history, trust and identity.
+- 46 unit tests covering crypto/SAS, pairing, admission rules, loop prevention, dedupe, sensitive blocking, history, trust, identity and LAN discovery parsing/trust filtering/throttling.
 
 ## Phase 2 — Headless reference node and end-to-end tests ✅
 
-- `crates/pigeon-cli` (`pigeon`): real protocol participant with `info`, `devices`, `forget`, `history`, `host`, `join`, `send`.
-- `scripts/e2e_smoke.py`: two-process tests over real TCP covering pairing + SAS + encrypted exchange, trusted reconnect without pairing, sensitive blocking on both devices, and rejection of untrusted devices.
+- `crates/pigeon-cli` (`pigeon`): real protocol participant with `info`, `devices`, `forget`, `history`, `host`, `join`, `send`, `discover`; `host --discover` answers LAN discovery probes and `send --discover` resolves a trusted host without typing its address.
+- `scripts/e2e_smoke.py`: two-process tests over real TCP covering pairing + SAS + encrypted exchange, trusted reconnect without pairing, sensitive blocking on both devices, rejection of untrusted devices, and LAN discovery probe/announce + `send --discover`.
 
 ## Phase 3 — Windows desktop app ✅ (v0.1 scope)
 
@@ -35,17 +35,18 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - Quick send (manual, bypasses sensitive block/dedupe) over live encrypted sessions.
 - Pause clipboard sync toggle: stops local capture/send and auto-applying remote items (incoming items still land in history); a banner shows the paused state with a one-click resume.
 - Auto-reconnect: addresses that worked for a trusted device are remembered in `settings.json` and redialled quietly in the background while the device is offline (toggle in Settings, default on).
-- Settings: device name, pause sync, auto-reconnect, sensitive policy (`block` default / `allow`), retention days, listen status with honest error banner, data folder and version info.
+- LAN discovery: the app answers UDP discovery probes (device id, display name, listen port; no clipboard data or pairing tokens), broadcasts probes for trusted devices, and auto-connects to offline trusted devices it finds. Can be turned off in Settings; without a remembered address or discovery answer, a manual connect from the Devices tab still works.
+- Settings: device name, pause sync, auto-reconnect, LAN discovery, sensitive policy (`block` default / `allow`), retention days, listen status with honest error banner, data folder and version info.
 - Tray: Open, Pair a device…, Quit; closing the window hides it so sync keeps running.
-- Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo check`, `cargo clippy -- -D warnings`, debug build; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block, paused sync behaviour, auto-reconnect to a trusted CLI host).
-- Not in this phase: code-signed installers, OS autostart toggle, mDNS discovery, NAT traversal.
+- Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo clippy -- -D warnings`, debug build; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block, paused sync behaviour, auto-reconnect via remembered address, and LAN discovery auto-connect to a trusted CLI host).
+- Not in this phase: code-signed installers, OS autostart toggle, mDNS/service-record discovery, NAT traversal.
 
 ## Phase 4 — Open-source project hygiene and CI ✅
 
 - ✅ MIT license, README, protocol spec, ADR, roadmap, security policy, contributing guide.
 - ✅ GitHub Actions workflow: Rust fmt/clippy/test + E2E smoke, Windows Tauri check, Android build job.
 - ✅ Repository pushed to GitHub and CI verified green (Rust, Windows Tauri and Android debug APK jobs all passed).
-- ✅ Automated release workflow (`.github/workflows/release.yml`): tagged pushes build the Windows NSIS installer, portable exe, Windows and Linux CLI, generate `SHA256SUMS.txt` and publish to GitHub Releases (unsigned pre-release `v0.1.0-alpha.1`).
+- ✅ Automated release workflow (`.github/workflows/release.yml`): tagged pushes build the Windows NSIS installer, portable exe, Windows and Linux CLI, generate `SHA256SUMS.txt` and publish to GitHub Releases. First release published: [`v0.1.0-alpha.1`](https://github.com/Twinion16/pastepigeon/releases/tag/v0.1.0-alpha.1) (unsigned pre-release, all five assets attached).
 - ⬜ Authenticode code-signing for Windows binaries, signed Android release builds and an automated update mechanism.
 
 ## Phase 5 — Android app 🟡 (scaffold)
@@ -76,18 +77,18 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 
 - ⏸ Native iOS app (SwiftUI) and macOS client need a Mac with Xcode; placeholder notes live in [`apps/ios/README.md`](apps/ios/README.md). iOS will use Share Extension and explicit pasteboard actions, never claiming background clipboard access.
 - ⬜ Shared-core FFI for Swift (or a documented wire-compatible implementation validated against the CLI).
-- ⬜ Encryption at rest for history/identity using OS keystores, clipboard sync pause toggle, auto-reconnect, accessibility/localization pass, performance and battery polish, independent security review, 1.0 release.
+- ⬜ Encryption at rest for history/identity using OS keystores, accessibility/localization pass, performance and battery polish, independent security review, 1.0 release.
 
 ---
 
 ## Known limitations in the current code (honest list)
 
-- Protocol v1 is LAN/VPN only; no discovery, no relay, no offline delivery (items are sent to currently connected peers only).
+- Protocol v1 is LAN/VPN only; LAN discovery is a UDP broadcast probe/announce hint on the local subnet (no mDNS, no cross-subnet discovery, no relay, no offline delivery — items are sent to currently connected peers only). Discovery announcements expose this device's id, display name and listen port to the local network; they can be disabled in Settings.
 - Windows app does not persist clipboard across restarts; history only contains items captured while the app ran (plus synced items).
 - Clipboard support is text only (no images or files).
 - Identity keys, trust store and history are plain JSON protected by OS account/disk permissions, not application-level encryption.
 - Sensitive-content detection is heuristic and best effort; it can miss secrets and can flag benign text. Manual Quick send is intentionally not blocked.
 - Auto-apply replaces the local clipboard without an extra confirmation prompt when the device permission `auto_apply` is on (the default); users can turn it off per device, or pause sync globally so received items only land in history.
-- Auto-reconnect only redials addresses remembered from earlier successful connections; there is no LAN discovery yet, so a paired device with a new IP needs one manual connect from the Devices tab.
+- Auto-reconnect uses addresses remembered from earlier successful connections plus LAN discovery answers; if broadcast is blocked on the network or the peer is on another subnet, a paired device needs one manual connect from the Devices tab.
 - Android app is a scaffold without sync transport; iOS/macOS are not started.
 - No independent security audit; pre-release builds are not recommended for highly sensitive data.
