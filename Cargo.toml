@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pigeon-core",
+    "crates/pigeon-cli",
+]
+exclude = [
+    "apps/windows/src-tauri",
+    "apps/android",
+    "apps/ios",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2021"
+license = "MIT"
+authors = ["Twinion16 and PastePigeon contributors"]
+repository = "https://github.com/Twinion16/pastepigeon"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+blake3 = "1"
+base64 = "0.22"
+hex = "0.4"
+percent-encoding = "2"
+rand = "0.8"
+snow = "0.9"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

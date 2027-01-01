@@ -1,0 +1,18 @@
+[package]
+name = "pigeon-cli"
+description = "Headless PastePigeon node and command-line client for real encrypted clipboard sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pigeon"
+path = "src/main.rs"
+
+[dependencies]
+pigeon-core = { path = "../pigeon-core" }
+serde.workspace = true
+serde_json.workspace = true

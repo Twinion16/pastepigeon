@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""End-to-end smoke test for the `pigeon` CLI node (real TCP + Noise XX + SAS).
+
+Usage:
+    cargo build -p pigeon-cli
+    python scripts/e2e_smoke.py [path/to/pigeon]
+
+Covers:
+  * QR pairing URI parsing, SAS agreement and mutual trust persistence
+  * bidirectional encrypted clipboard exchange (host <-> guest)
+  * trusted reconnect without pairing (`pigeon send`)
+  * sensitive-content blocking end to end
+  * rejection of an untrusted device that knows the host key
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    ROOT, "target", "debug", "pigeon.exe" if os.name == "nt" else "pigeon"
+)
+if not os.path.exists(EXE):
+    sys.exit(f"pigeon binary not found at {EXE}; run `cargo build -p pigeon-cli` first")
+
+
+def run(args, **kw):
+    return subprocess.run([EXE, *args], capture_output=True, text=True, timeout=30, **kw)
+
+
+def wait_for_line(proc, pattern, timeout=15):
+    lines = []
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        lines.append(line.rstrip())
+        m = re.search(pattern, line)
+        if m:
+            return m, lines
+    raise AssertionError(f"pattern {pattern!r} not seen; output so far: {lines}")
+
+
+def main():
+    root = tempfile.mkdtemp(prefix="pigeon-e2e-")
+    host_dir = os.path.join(root, "host")
+    guest_dir = os.path.join(root, "guest")
+    try:
+        # 1. Pairing + bidirectional clipboard exchange.
+        host = subprocess.Popen(
+            [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--pair",
+             "--yes", "--once", "--send", "hello from host PC"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        m, host_lines = wait_for_line(host, r"^PAIRING_URI=(\S+)")
+        uri = m.group(1)
+        guest = run(["--data-dir", guest_dir, "join", uri, "--yes",
+                     "--send", "hello from guest phone", "--name", "Guest CLI"])
+        host_out, _ = host.communicate(timeout=30)
+        host_text = "\n".join(host_lines) + host_out
+
+        assert guest.returncode == 0, guest.stdout + guest.stderr
+        assert host.returncode == 0, host_text
+        assert "hello from guest phone" in host_text
+        assert "hello from host PC" in guest.stdout
+        assert open(os.path.join(host_dir, "clipboard.txt"), encoding="utf-8").read() == "hello from guest phone"
+        assert open(os.path.join(guest_dir, "clipboard.txt"), encoding="utf-8").read() == "hello from host PC"
+        mh = re.search(r"sas=(\d{6})", host_text)
+        mg = re.search(r"sas=(\d{6})", guest.stdout)
+        assert mh and mg and mh.group(1) == mg.group(1), "SAS mismatch between host and guest"
+
+        hid = re.search(r"device_id:\s+([0-9a-f]{32})", run(["--data-dir", host_dir, "info"]).stdout).group(1)
+        gid = re.search(r"device_id:\s+([0-9a-f]{32})", run(["--data-dir", guest_dir, "info"]).stdout).group(1)
+        assert gid in run(["--data-dir", host_dir, "devices"]).stdout
+        assert hid in run(["--data-dir", guest_dir, "devices"]).stdout
+        print(f"[ok] pairing + SAS {mh.group(1)} + encrypted exchange")
+
+        # 2. Trusted reconnect without pairing token.
+        host2 = subprocess.Popen(
+            [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--once",
+             "--send", "reply from host"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        m, h2_lines = wait_for_line(host2, r"LISTENING addr=(\S+)")
+        addr = m.group(1)
+        sent = run(["--data-dir", guest_dir, "send", addr, "--device", hid, "--text", "trusted hello"])
+        h2_out, _ = host2.communicate(timeout=30)
+        h2_text = "\n".join(h2_lines) + h2_out
+        assert sent.returncode == 0, sent.stdout + sent.stderr
+        assert host2.returncode == 0, h2_text
+        assert "trusted hello" in h2_text and "reply from host" in sent.stdout
+        assert open(os.path.join(host_dir, "clipboard.txt"), encoding="utf-8").read() == "trusted hello"
+        assert open(os.path.join(guest_dir, "clipboard.txt"), encoding="utf-8").read() == "reply from host"
+        print("[ok] trusted reconnect without pairing")
+
+        # 3. Sensitive content is blocked end to end.
+        host3 = subprocess.Popen(
+            [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--once"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        m, h3_lines = wait_for_line(host3, r"LISTENING addr=(\S+)")
+        sent3 = run(["--data-dir", guest_dir, "send", m.group(1), "--device", hid,
+                     "--text", "password = hunter2"])
+        h3_out, _ = host3.communicate(timeout=30)
+        h3_text = "\n".join(h3_lines) + h3_out
+        assert "blocked" in h3_text.lower() and "hunter2" not in h3_text
+        assert "blocked_sensitive" in sent3.stdout
+        assert open(os.path.join(host_dir, "clipboard.txt"), encoding="utf-8").read() == "trusted hello"
+        print("[ok] sensitive content blocked on both devices")
+
+        # 4. Untrusted device that knows the host key is rejected.
+        stranger_dir = os.path.join(root, "stranger")
+        run(["--data-dir", stranger_dir, "info"])
+        shutil.copyfile(os.path.join(guest_dir, "trust.json"), os.path.join(stranger_dir, "trust.json"))
+        host4 = subprocess.Popen(
+            [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--once"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        m, h4_lines = wait_for_line(host4, r"LISTENING addr=(\S+)")
+        bad = run(["--data-dir", stranger_dir, "send", m.group(1), "--device", hid,
+                   "--text", "intrusion"])
+        assert bad.returncode != 0 and "not_trusted" in (bad.stdout + bad.stderr), bad.stdout + bad.stderr
+        host4.kill()
+        h4_out, _ = host4.communicate(timeout=10)
+        assert "REFUSED" in "\n".join(h4_lines) + (h4_out or "")
+        assert open(os.path.join(host_dir, "clipboard.txt"), encoding="utf-8").read() == "trusted hello"
+        print("[ok] untrusted device rejected (not_trusted)")
+
+        print("ALL E2E CHECKS PASSED")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

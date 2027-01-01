@@ -1,0 +1,40 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Node / web
+node_modules/
+dist/
+.vite/
+
+# Tauri
+apps/windows/src-tauri/gen/
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.jks
+*.keystore
+!apps/android/keystore/README.md
+
+# iOS / macOS
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local runtime data
+*.pigeon/
+.env
+.env.*
+!.env.example

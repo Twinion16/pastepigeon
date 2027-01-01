@@ -1,0 +1,40 @@
+//! PastePigeon core.
+//!
+//! Shared, platform-neutral building blocks used by the Windows app, the CLI
+//! node and (through the wire protocol) the Android and iOS clients:
+//!
+//! * clipboard item model and validation
+//! * on-device sensitive-content detection
+//! * device identity, Noise XX handshakes and 6-digit SAS
+//! * pairing URIs and encrypted sessions
+//! * trusted device store and clipboard history
+//! * loop-safe clipboard sync engine
+
+pub mod connection;
+pub mod crypto;
+pub mod error;
+pub mod history;
+pub mod identity;
+pub mod model;
+pub mod pairing;
+pub mod protocol;
+pub mod sensitive;
+pub mod session;
+pub mod sync;
+pub mod trust;
+
+pub use connection::{
+    accept_connection, connect_to_host, connect_trusted, now_ms, ActiveSession, AuthPrompt,
+    PairingOffer,
+};
+pub use crypto::derive_sas;
+pub use error::{Error, Result};
+pub use history::{EntrySource, History, HistoryEntry, HistoryFilter, SourceFilter};
+pub use identity::{Identity, Platform};
+pub use model::{classify, ClipboardItem, ContentKind, MAX_TEXT_BYTES};
+pub use pairing::PairingUri;
+pub use protocol::{AckStatus, WireMessage, PROTOCOL_VERSION};
+pub use sensitive::{assess_sensitivity, SensitivityReport};
+pub use session::Session;
+pub use sync::{CaptureOutcome, RemoteOutcome, SensitivePolicy, SyncEngine, SyncPolicy};
+pub use trust::{DevicePermissions, TrustStore, TrustedDevice};
