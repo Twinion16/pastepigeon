@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard};
 
+use pigeon_core::discovery::{DiscoveryResponder, DEFAULT_DISCOVERY_PORT};
 use pigeon_core::history::{History, DEFAULT_MAX_ENTRIES};
 use pigeon_core::identity::{Identity, Platform};
 use pigeon_core::protocol::WireMessage;
@@ -38,6 +39,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_discovery_port() -> u16 {
+    DEFAULT_DISCOVERY_PORT
+}
+
 /// User-adjustable settings persisted to `settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -58,6 +63,12 @@ pub struct Settings {
     /// Last address a trusted device was reachable at (device id → IP:port).
     #[serde(default)]
     pub known_addrs: BTreeMap<String, String>,
+    /// Answer LAN discovery probes and probe the LAN for trusted devices.
+    #[serde(default = "default_true")]
+    pub lan_discovery: bool,
+    /// UDP port used for LAN discovery probes and announcements (`0` disables).
+    #[serde(default = "default_discovery_port")]
+    pub discovery_port: u16,
 }
 
 impl Default for Settings {
@@ -69,6 +80,8 @@ impl Default for Settings {
             sync_paused: false,
             auto_reconnect: true,
             known_addrs: BTreeMap::new(),
+            lan_discovery: true,
+            discovery_port: DEFAULT_DISCOVERY_PORT,
         }
     }
 }
@@ -202,6 +215,8 @@ pub struct AppState {
     pub next_session_id: AtomicU64,
     pub active_admissions: AtomicU64,
     pub pairing_busy: std::sync::atomic::AtomicBool,
+    /// Keeps the LAN discovery responder thread alive for the app's lifetime.
+    pub discovery: Mutex<Option<DiscoveryResponder>>,
 }
 
 pub fn default_device_name() -> String {
@@ -248,6 +263,7 @@ impl AppState {
             next_session_id: AtomicU64::new(1),
             active_admissions: AtomicU64::new(0),
             pairing_busy: std::sync::atomic::AtomicBool::new(false),
+            discovery: Mutex::new(None),
         })
     }
 
@@ -362,6 +378,7 @@ pub fn build_status(state: &AppState) -> StatusDto {
             retention_days: settings.retention_days,
             sync_paused: settings.sync_paused,
             auto_reconnect: settings.auto_reconnect,
+            lan_discovery: settings.lan_discovery,
         },
         data_dir: state.paths.dir.display().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),

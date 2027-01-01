@@ -88,6 +88,15 @@ pub fn set_auto_reconnect(
     Ok(build_status(&state))
 }
 
+/// Enable or disable LAN discovery (answering probes for this PC and probing
+/// for trusted devices).
+#[tauri::command]
+pub fn set_lan_discovery(state: State<'_, AppState>, enabled: bool) -> Result<StatusDto, String> {
+    state.settings.lock_ok().lan_discovery = enabled;
+    state.save_settings()?;
+    Ok(build_status(&state))
+}
+
 #[tauri::command]
 pub fn open_pairing(
     state: State<'_, AppState>,

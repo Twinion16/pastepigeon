@@ -8,8 +8,9 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use pigeon_core::discovery::{AnnouncementInfo, DiscoveryBrowser, DiscoveryResponder};
 use pigeon_core::protocol::{AckStatus, WireMessage};
 use pigeon_core::{accept_connection, connect_trusted, now_ms};
 use pigeon_core::{
@@ -30,6 +31,8 @@ const SESSION_POLL: Duration = Duration::from_millis(25);
 const RECONNECT_TICK: Duration = Duration::from_secs(5);
 /// Minimum time between reconnect attempts to the same device.
 const RECONNECT_RETRY_MS: u64 = 20_000;
+/// How long the reconnect loop waits for LAN discovery answers per round.
+const DISCOVERY_WAIT_MS: u64 = 650;
 
 struct ResetFlag<'a>(&'a AtomicBool);
 
@@ -584,21 +587,127 @@ pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: SocketAddr
     });
 }
 
-/// Quietly redial trusted devices whose address was remembered from an
-/// earlier successful connection. Failures are expected (the peer may simply
-/// be offline) and never produce toasts or logs.
+/// Answer LAN discovery probes while discovery is enabled and the TCP
+/// listener is up. The responder only announces this device's id, display
+/// name and listen port; clipboard data and pairing tokens never leave the
+/// encrypted session channel.
+pub fn spawn_discovery_responder(app: AppHandle) {
+    let port = app.state::<AppState>().settings.lock_ok().discovery_port;
+    if port == 0 {
+        return;
+    }
+    let provider_app = app.clone();
+    let result = DiscoveryResponder::spawn_with(
+        SocketAddr::from(([0, 0, 0, 0], port)),
+        move || {
+            let state = provider_app.state::<AppState>();
+            let enabled = state.settings.lock_ok().lan_discovery;
+            if !enabled {
+                return None;
+            }
+            let listen_port = state.listen.lock_ok().local_addr?.port();
+            let identity = state.identity.lock_ok().clone();
+            Some(AnnouncementInfo {
+                device_id: identity.device_id(),
+                name: identity.name,
+                listen_port,
+            })
+        },
+    );
+    match result {
+        Ok(responder) => {
+            app.state::<AppState>()
+                .discovery
+                .lock_ok()
+                .replace(responder);
+        }
+        Err(error) => {
+            // Another instance or program may own the UDP port; discovery is
+            // an optional convenience, so the app keeps working without it.
+            eprintln!(
+                "pastepigeon: LAN discovery responder unavailable on UDP port {port}: {error}"
+            );
+        }
+    }
+}
+
+/// Dial a trusted device in the background on behalf of the auto-reconnect /
+/// discovery loop. Failures are expected (the peer may be offline) and never
+/// produce toasts or logs.
+fn auto_connect(app: AppHandle, device_id: String, addr: SocketAddr) {
+    let state = app.state::<AppState>();
+    let identity = state.identity.lock_ok().clone();
+    let trust = state.trust.lock_ok().clone();
+    thread::spawn(move || {
+        let Ok(active) = connect_trusted(addr, &device_id, &identity, &trust, now_ms()) else {
+            return;
+        };
+        let state = app.state::<AppState>();
+        // The user may have forgotten the device meanwhile.
+        if state.trust.lock_ok().find_by_id(&device_id).is_none() {
+            let mut session = active.session;
+            let _ = session.send(&WireMessage::Goodbye {
+                reason: Some("device is no longer trusted".into()),
+            });
+            session.shutdown();
+            return;
+        }
+        remember_peer_addr(&app, &device_id, addr);
+        let name = active.peer.name.clone();
+        spawn_session(&app, active);
+        emit_toast(&app, "success", &format!("Reconnected to {name}."));
+    });
+}
+
+/// Quietly reconnect to offline trusted devices. Candidate addresses come
+/// from LAN discovery answers (when enabled) and from addresses remembered
+/// after earlier successful connections. Both are only hints: `connect_trusted`
+/// always authenticates the peer against the pinned static key in the trust
+/// store, and discovery answers are filtered to trusted device ids.
 pub fn spawn_reconnect_loop(app: AppHandle) {
     thread::spawn(move || {
         // Let startup finish before dialling.
         thread::sleep(Duration::from_secs(2));
         let mut last_attempt: HashMap<String, u64> = HashMap::new();
+        let mut browser: Option<DiscoveryBrowser> = None;
         loop {
             let state = app.state::<AppState>();
-            let (enabled, known) = {
+            let (auto_reconnect, lan_discovery, discovery_port, known) = {
                 let settings = state.settings.lock_ok();
-                (settings.auto_reconnect, settings.known_addrs.clone())
+                (
+                    settings.auto_reconnect,
+                    settings.lan_discovery,
+                    settings.discovery_port,
+                    settings.known_addrs.clone(),
+                )
             };
-            if enabled && !known.is_empty() {
+
+            // Probe the LAN for trusted devices. The browser socket is bound
+            // lazily and rebound if the configured UDP port changes.
+            let mut discovered: HashMap<String, SocketAddr> = HashMap::new();
+            if auto_reconnect && lan_discovery && discovery_port != 0 {
+                if browser.as_ref().map(DiscoveryBrowser::discovery_port) != Some(discovery_port)
+                {
+                    browser = DiscoveryBrowser::bind(discovery_port).ok();
+                }
+                if let Some(browser) = browser.as_ref() {
+                    let self_id = state.identity.lock_ok().device_id();
+                    let _ = browser.probe();
+                    let deadline = Instant::now() + Duration::from_millis(DISCOVERY_WAIT_MS);
+                    loop {
+                        let trust = state.trust.lock_ok().clone();
+                        for peer in browser.drain_trusted(&self_id, &trust) {
+                            discovered.entry(peer.device_id).or_insert(peer.addr);
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
+            }
+
+            if auto_reconnect {
                 let trust = state.trust.lock_ok().clone();
                 let online: HashSet<String> = state
                     .sessions
@@ -613,10 +722,15 @@ pub fn spawn_reconnect_loop(app: AppHandle) {
                     if online.contains(&device.device_id) {
                         continue;
                     }
-                    let Some(addr_text) = known.get(&device.device_id) else {
-                        continue;
-                    };
-                    let Ok(addr) = addr_text.parse::<SocketAddr>() else {
+                    let addr = discovered
+                        .get(&device.device_id)
+                        .copied()
+                        .or_else(|| {
+                            known
+                                .get(&device.device_id)
+                                .and_then(|text| text.parse::<SocketAddr>().ok())
+                        });
+                    let Some(addr) = addr else {
                         continue;
                     };
                     let last = last_attempt.get(&device.device_id).copied().unwrap_or(0);
@@ -624,33 +738,7 @@ pub fn spawn_reconnect_loop(app: AppHandle) {
                         continue;
                     }
                     last_attempt.insert(device.device_id.clone(), now);
-
-                    let identity = state.identity.lock_ok().clone();
-                    let trust_snapshot = trust.clone();
-                    let app = app.clone();
-                    let device_id = device.device_id.clone();
-                    thread::spawn(move || {
-                        let Ok(active) =
-                            connect_trusted(addr, &device_id, &identity, &trust_snapshot, now_ms())
-                        else {
-                            // The device is offline or unreachable; try again later.
-                            return;
-                        };
-                        let state = app.state::<AppState>();
-                        // The user may have forgotten the device meanwhile.
-                        if state.trust.lock_ok().find_by_id(&device_id).is_none() {
-                            let mut session = active.session;
-                            let _ = session.send(&WireMessage::Goodbye {
-                                reason: Some("device is no longer trusted".into()),
-                            });
-                            session.shutdown();
-                            return;
-                        }
-                        remember_peer_addr(&app, &device_id, addr);
-                        let name = active.peer.name.clone();
-                        spawn_session(&app, active);
-                        emit_toast(&app, "success", &format!("Reconnected to {name}."));
-                    });
+                    auto_connect(app.clone(), device.device_id.clone(), addr);
                 }
             }
             thread::sleep(RECONNECT_TICK);

@@ -36,6 +36,7 @@ export interface SettingsDto {
   retention_days: number;
   sync_paused: boolean;
   auto_reconnect: boolean;
+  lan_discovery: boolean;
 }
 
 export interface StatusDto {

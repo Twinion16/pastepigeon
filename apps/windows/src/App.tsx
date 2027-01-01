@@ -1045,6 +1045,15 @@ function SettingsView({
     }
   };
 
+  const setDiscovery = async (enabled: boolean) => {
+    try {
+      await api.setLanDiscovery(enabled);
+      await refresh();
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
   return (
     <div className="view settings-view">
       <section className="panel">
@@ -1116,14 +1125,29 @@ function SettingsView({
             <div>
               <span>Auto-reconnect to trusted devices</span>
               <small>
-                Quietly redial trusted devices whose last address this PC remembers. Turn off to
-                connect only manually from the Devices tab.
+                Quietly connect to offline trusted devices using their remembered address or a LAN
+                discovery answer. Turn off to connect only manually from the Devices tab.
               </small>
             </div>
             <input
               type="checkbox"
               checked={status.settings.auto_reconnect}
               onChange={() => void setReconnect(!status.settings.auto_reconnect)}
+            />
+          </label>
+          <label className="toggle-row">
+            <div>
+              <span>Discover devices on the local network</span>
+              <small>
+                Answer discovery probes and look for trusted devices on your LAN. Probes carry no
+                clipboard data; announcements only share this PC&rsquo;s device ID, name and listen
+                port, and connections still require the paired encryption keys.
+              </small>
+            </div>
+            <input
+              type="checkbox"
+              checked={status.settings.lan_discovery}
+              onChange={() => void setDiscovery(!status.settings.lan_discovery)}
             />
           </label>
         </div>

@@ -29,6 +29,7 @@ pub fn run() {
             clipboard::spawn_watcher(handle.clone());
             if let Some(listener) = listener {
                 net::spawn_listener(handle.clone(), listener);
+                net::spawn_discovery_responder(handle.clone());
             }
             net::spawn_reconnect_loop(handle.clone());
             Ok(())
@@ -48,6 +49,7 @@ pub fn run() {
             commands::set_settings,
             commands::set_sync_paused,
             commands::set_auto_reconnect,
+            commands::set_lan_discovery,
             commands::open_pairing,
             commands::close_pairing,
             commands::respond_pairing,

@@ -71,6 +71,7 @@ pub struct SettingsDto {
     pub retention_days: u32,
     pub sync_paused: bool,
     pub auto_reconnect: bool,
+    pub lan_discovery: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

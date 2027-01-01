@@ -13,7 +13,9 @@ This launches `pastepigeon.exe` against a throwaway data directory, pairs a
   6. with sync paused, local copies are not captured and incoming items only
      land in history (the clipboard is left alone);
   7. with auto-reconnect enabled and a remembered address, the app redials a
-     trusted CLI host and receives an item from it without any manual action.
+     trusted CLI host and receives an item from it without any manual action;
+  8. with LAN discovery enabled, the app finds a trusted CLI host that answers
+     discovery probes (no remembered address) and connects to it on its own.
 
 Requirements: Windows, an interactive desktop session, and built debug binaries:
     cargo build -p pigeon-cli
@@ -44,6 +46,12 @@ APP = ROOT / "apps" / "windows" / "src-tauri" / "target" / "debug" / (
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
@@ -176,6 +184,8 @@ def write_settings(app_dir: Path, **overrides) -> None:
         "sync_paused": False,
         "auto_reconnect": True,
         "known_addrs": {},
+        "lan_discovery": True,
+        "discovery_port": 47824,
     }
     settings.update(overrides)
     (app_dir / "settings.json").write_text(
@@ -389,6 +399,7 @@ def main() -> int:
             listen_port=auto_port,
             sync_paused=False,
             auto_reconnect=True,
+            lan_discovery=False,
             known_addrs={cli_id: f"127.0.0.1:{cli_port}"},
         )
         log3 = root / "app3.log"
@@ -408,6 +419,65 @@ def main() -> int:
         clip = wait_for_clipboard(auto_payload)
         assert clip == auto_payload, f"Windows clipboard is {clip!r}, expected {auto_payload!r}"
         print("[ok] auto-reconnect redialled the trusted CLI host and received an encrypted item")
+        stop_app(app_proc)
+        app_proc = None
+
+        # ---- 9. LAN discovery: no remembered address and no manual connect.
+        # A trusted CLI host answers UDP probes; the app broadcasts a probe on
+        # its own, gets the announcement, and dials the host.
+        cli_port = free_port()
+        discovery_port = free_udp_port()
+        discovered_payload = "lan-discovery-" + os.urandom(4).hex()
+        cli_host = subprocess.Popen(
+            [str(PIGEON), "--data-dir", str(cli_dir), "host",
+             "--bind", f"0.0.0.0:{cli_port}", "--discover",
+             "--discovery-port", str(discovery_port), "--send", discovered_payload,
+             "--once"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        assert cli_host.stdout is not None
+        listening = False
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            line = cli_host.stdout.readline()
+            if not line:
+                break
+            if line.startswith("LISTENING"):
+                listening = True
+                break
+        assert listening, "CLI discovery host did not start listening"
+
+        discovery_app_port = free_port()
+        write_settings(
+            app_dir,
+            listen_port=discovery_app_port,
+            sync_paused=False,
+            auto_reconnect=True,
+            lan_discovery=True,
+            discovery_port=discovery_port,
+            known_addrs={},
+        )
+        log4 = root / "app4.log"
+        logs.append(log4)
+        app_proc = start_app(app_dir, log4)
+        wait_for_port(discovery_app_port, app_proc)
+
+        try:
+            host_out, _ = cli_host.communicate(timeout=40)
+        except subprocess.TimeoutExpired:
+            cli_host.kill()
+            host_out, _ = cli_host.communicate()
+            raise AssertionError(
+                f"app never discovered and connected to the CLI host:\n{host_out}"
+            )
+        assert cli_host.returncode == 0, host_out
+        assert "SESSION_CLOSED" in (host_out or ""), host_out
+        wait_for_history(app_dir, discovered_payload)
+        clip = wait_for_clipboard(discovered_payload)
+        assert clip == discovered_payload, (
+            f"Windows clipboard is {clip!r}, expected {discovered_payload!r}"
+        )
+        print("[ok] LAN discovery: app found the trusted CLI host and received an encrypted item")
         stop_app(app_proc)
         app_proc = None
 
