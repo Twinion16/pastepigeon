@@ -147,6 +147,11 @@ impl SyncEngine {
         &self.device_name
     }
 
+    /// Update the display name stamped on newly captured items.
+    pub fn set_device_name(&mut self, name: impl Into<String>) {
+        self.device_name = name.into();
+    }
+
     pub fn history(&self) -> &History {
         &self.history
     }

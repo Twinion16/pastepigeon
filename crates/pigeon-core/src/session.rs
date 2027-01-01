@@ -80,6 +80,21 @@ impl Session {
         }
         let mut ciphertext = vec![0u8; plaintext.len() + 64];
         let n = self.transport.write_message(&plaintext, &mut ciphertext)?;
+        if self.nonblocking {
+            // `try_recv` switches the socket into non-blocking mode for reads.
+            // A full kernel send buffer would otherwise fail a send with
+            // `WouldBlock` and tear down a healthy session, so writes briefly
+            // switch the socket back to blocking mode.
+            self.stream.set_nonblocking(false)?;
+            let _ = self
+                .stream
+                .set_write_timeout(Some(std::time::Duration::from_secs(10)));
+            let result = write_frame(&mut self.stream, &ciphertext[..n]);
+            let restored = self.stream.set_nonblocking(true);
+            result?;
+            restored?;
+            return Ok(());
+        }
         write_frame(&mut self.stream, &ciphertext[..n])
     }
 
