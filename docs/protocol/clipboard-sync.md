@@ -243,6 +243,8 @@ For each `clipboard_update` from an authenticated peer:
 
 Clients send a `clipboard_ack` for every accepted `clipboard_update`, including on failure paths that reach step 2 or later.
 
+**Client-side pause (Windows app).** Pausing sync is a local UI state, not a wire message. While paused the client skips local capture (priming the engine's clipboard hash so copies made during the pause are not synced when sync resumes), does not auto-apply incoming items, and stores accepted remote items in history only. Quick send (manual send) still works. Peers see normal `stored` acknowledgements and are not told that the other side is paused.
+
 ### 7.3 Manual send ("Quick send")
 
 `SyncEngine::manual_item(text, now)` creates and stores a `ClipboardItem` directly, bypassing the automatic sensitive block and automatic dedupe, because the user is explicitly looking at the content and chose to send it. Size (≤ 64 KiB) and non-empty checks still apply, and the item is still validated by the receiver. Clients must make manual-send UI distinct from automatic capture.
@@ -285,7 +287,7 @@ All files are UTF-8 JSON in the platform data directory (Windows app: `%APPDATA%
 - `identity.json` — `version`, `private_key` (base64url), `public_key`, `name`, `platform`.
 - `trust.json` — `version`, `devices[]` with `device_id`, `name`, `platform`, `static_public_key`, `paired_at_ms`, `last_seen_at_ms`, `permissions`.
 - `history.json` — `version`, `max_entries`, `entries[]` with `item`, `source` (`local` or `remote { device_id, device_name }`), `received_at_ms`, `pinned`, `favorite`, `collection`.
-- `settings.json` (Windows app) — `listen_port`, `sensitive_policy`, `retention_days` (`0` = keep forever).
+- `settings.json` (Windows app) — `listen_port`, `sensitive_policy`, `retention_days` (`0` = keep forever), `sync_paused`, `auto_reconnect`, `known_addrs` (`device_id → IP:port` remembered from successful connections; never transmitted to peers).
 
 History metadata (pins, favourites, collections) is local-only and never transmitted. History is never synced as a whole; only individual items travel. Retention removes unpinned, non-favourite entries older than the configured age; capacity keeps the newest entries and protects pinned/favourite entries.
 

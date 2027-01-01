@@ -33,17 +33,20 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - Devices view: trusted devices, online status, per-device permissions (`clipboard_sync`, `auto_apply`, `receive_files` reserved), manual connect by `IP:port` for trusted devices, forget device (closes live session).
 - Clipboard view: searchable history with kind/source/collection filters, pin, favourite, collections, delete, copy back to clipboard, clear unpinned; "From &lt;device&gt;" provenance; every action persisted to `history.json`.
 - Quick send (manual, bypasses sensitive block/dedupe) over live encrypted sessions.
-- Settings: device name, sensitive policy (`block` default / `allow`), retention days, listen status with honest error banner, data folder and version info.
+- Pause clipboard sync toggle: stops local capture/send and auto-applying remote items (incoming items still land in history); a banner shows the paused state with a one-click resume.
+- Auto-reconnect: addresses that worked for a trusted device are remembered in `settings.json` and redialled quietly in the background while the device is offline (toggle in Settings, default on).
+- Settings: device name, pause sync, auto-reconnect, sensitive policy (`block` default / `allow`), retention days, listen status with honest error banner, data folder and version info.
 - Tray: Open, Pair a device…, Quit; closing the window hides it so sync keeps running.
-- Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo check`, `cargo clippy -- -D warnings`, debug build; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block).
-- Not in this phase: installer signing / release artifacts, OS autostart toggle, mDNS discovery, auto-reconnect to known devices.
+- Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo check`, `cargo clippy -- -D warnings`, debug build; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block, paused sync behaviour, auto-reconnect to a trusted CLI host).
+- Not in this phase: code-signed installers, OS autostart toggle, mDNS discovery, NAT traversal.
 
 ## Phase 4 — Open-source project hygiene and CI ✅
 
 - ✅ MIT license, README, protocol spec, ADR, roadmap, security policy, contributing guide.
 - ✅ GitHub Actions workflow: Rust fmt/clippy/test + E2E smoke, Windows Tauri check, Android build job.
 - ✅ Repository pushed to GitHub and CI verified green (Rust, Windows Tauri and Android debug APK jobs all passed).
-- ⬜ Signed Windows release builds and automated release pipeline.
+- ✅ Automated release workflow (`.github/workflows/release.yml`): tagged pushes build the Windows NSIS installer, portable exe, Windows and Linux CLI, generate `SHA256SUMS.txt` and publish to GitHub Releases (unsigned pre-release `v0.1.0-alpha.1`).
+- ⬜ Authenticode code-signing for Windows binaries, signed Android release builds and an automated update mechanism.
 
 ## Phase 5 — Android app 🟡 (scaffold)
 
@@ -84,6 +87,7 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - Clipboard support is text only (no images or files).
 - Identity keys, trust store and history are plain JSON protected by OS account/disk permissions, not application-level encryption.
 - Sensitive-content detection is heuristic and best effort; it can miss secrets and can flag benign text. Manual Quick send is intentionally not blocked.
-- Auto-apply replaces the local clipboard without an extra confirmation prompt when the device permission `auto_apply` is on (the default); users can turn it off per device so received items only land in history.
+- Auto-apply replaces the local clipboard without an extra confirmation prompt when the device permission `auto_apply` is on (the default); users can turn it off per device, or pause sync globally so received items only land in history.
+- Auto-reconnect only redials addresses remembered from earlier successful connections; there is no LAN discovery yet, so a paired device with a new IP needs one manual connect from the Devices tab.
 - Android app is a scaffold without sync transport; iOS/macOS are not started.
 - No independent security audit; pre-release builds are not recommended for highly sensitive data.
