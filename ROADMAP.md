@@ -38,11 +38,11 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - Verified locally: frontend `tsc --noEmit && vite build`; backend `cargo check`, `cargo clippy -- -D warnings`, debug build; `scripts/smoke_windows_app.py` exercised the real app + real Windows clipboard against a CLI peer (receive → history + clipboard write, no echo, local capture, sensitive block).
 - Not in this phase: installer signing / release artifacts, OS autostart toggle, mDNS discovery, auto-reconnect to known devices.
 
-## Phase 4 — Open-source project hygiene and CI 🟡
+## Phase 4 — Open-source project hygiene and CI ✅
 
 - ✅ MIT license, README, protocol spec, ADR, roadmap, security policy, contributing guide.
 - ✅ GitHub Actions workflow: Rust fmt/clippy/test + E2E smoke, Windows Tauri check, Android build job.
-- 🟡 Repository pushed to GitHub and CI verified green (checked right after the first push).
+- ✅ Repository pushed to GitHub and CI verified green (Rust, Windows Tauri and Android debug APK jobs all passed).
 - ⬜ Signed Windows release builds and automated release pipeline.
 
 ## Phase 5 — Android app 🟡 (scaffold)
@@ -50,7 +50,7 @@ This roadmap tracks the phases from the original project brief. Status reflects 
 - `apps/android`: Kotlin + Jetpack Compose project (Gradle Kotlin DSL, Material 3, `minSdk 26`, `targetSdk 35`).
 - Implemented in the scaffold: foreground-only clipboard capture (explicit "Capture clipboard" action and lifecycle-resume refresh while the app is visible), `ACTION_SEND` share target for text, local history stored on-device, sensitive-content warning via a conservative local check, and an honest "Device sync — not available yet in this build" status panel.
 - Not implemented yet: pairing/crypto transport on Android. The intended path is binding `pigeon-core` (Rust) through JNI so sync policy and cryptography stay single-sourced; this requires the Android NDK toolchain and a dedicated milestone.
-- ⏸ Not compiled locally (no JDK/Android SDK on the original workstation); the CI `android` job compiles the debug APK.
+- ✅ Compiled by the CI `android` job (debug APK artifact); not compiled locally on the original Windows workstation (no JDK/Android SDK there). Not yet tested on a device or emulator.
 
 ## Phase 6 — MVP: Windows + Android text sync ⬜
 

@@ -76,8 +76,9 @@ CI compiles this app in the `android` job (`.github/workflows/ci.yml`) and
 uploads the debug APK as an artifact.
 
 > The initial scaffold was written on a Windows machine without a JDK or
-> Android SDK installed, so it was verified in CI rather than locally. If a
-> build error is found, please open an issue or PR.
+> Android SDK installed. It is compiled by the GitHub Actions `android` job
+> (debug APK artifact) but has not yet been run on a device or emulator; expect
+> rough edges in the UI. If a build error is found, please open an issue or PR.
 
 ## Project layout
 
