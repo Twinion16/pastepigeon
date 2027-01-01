@@ -1,0 +1,92 @@
+export type Kind = "text" | "link" | "code";
+
+export interface DevicePermissions {
+  clipboard_sync: boolean;
+  auto_apply: boolean;
+  receive_files: boolean;
+}
+
+export interface DeviceDto {
+  device_id: string;
+  name: string;
+  platform: string;
+  paired_at_ms: number;
+  online: boolean;
+  permissions: DevicePermissions;
+}
+
+export interface PeerDto {
+  device_id: string;
+  name: string;
+  platform: string;
+  connected_at_ms: number;
+}
+
+export interface PairingInfoDto {
+  uri: string;
+  qr_svg: string;
+  host: string;
+  expires_in_ms: number;
+  name: string;
+}
+
+export interface SettingsDto {
+  listen_port: number;
+  sensitive_policy: "block" | "allow";
+  retention_days: number;
+}
+
+export interface StatusDto {
+  device_id: string;
+  device_name: string;
+  platform: string;
+  listen_addr: string | null;
+  listen_error: string | null;
+  listen_port: number;
+  pairing: PairingInfoDto | null;
+  peers: PeerDto[];
+  devices: DeviceDto[];
+  history_count: number;
+  settings: SettingsDto;
+  data_dir: string;
+  version: string;
+  protocol: string;
+}
+
+export interface HistoryDto {
+  id: string;
+  text: string;
+  kind: Kind;
+  origin_device_id: string;
+  origin_device_name: string;
+  source: "local" | "remote";
+  source_device_name: string | null;
+  created_at_ms: number;
+  received_at_ms: number;
+  pinned: boolean;
+  favorite: boolean;
+  collection: string | null;
+  byte_len: number;
+}
+
+export interface PairingRequest {
+  id: number;
+  sas: string;
+  peer_name: string;
+  peer_platform: string;
+  peer_device_id: string;
+}
+
+export interface ToastPayload {
+  kind: "info" | "success" | "warning" | "error";
+  message: string;
+}
+
+export type View = "clipboard" | "devices" | "pair" | "settings";
+
+export interface HistoryUiFilter {
+  query: string;
+  kind: "all" | Kind;
+  source: "all" | "local" | "remote" | "pinned" | "favorites";
+  collection: string | null;
+}

@@ -1,0 +1,328 @@
+//! Tauri commands exposed to the frontend (`src/api.ts`).
+
+use std::net::SocketAddr;
+
+use pigeon_core::history::HistoryFilter;
+use pigeon_core::identity::Platform;
+use pigeon_core::model::MAX_TEXT_BYTES;
+use pigeon_core::sync::SensitivePolicy;
+use pigeon_core::{now_ms, DevicePermissions, PairingOffer};
+use tauri::{AppHandle, Emitter, State};
+
+use crate::dto::{HistoryDto, StatusDto};
+use crate::net;
+use crate::state::{
+    build_status, cancel_pending_pairing, ActiveOffer, AppState, LockExt,
+};
+
+#[tauri::command]
+pub fn get_status(state: State<'_, AppState>) -> Result<StatusDto, String> {
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryDto>, String> {
+    let entries = state
+        .engine
+        .lock_ok()
+        .history()
+        .search(&HistoryFilter::default());
+    Ok(entries.iter().map(HistoryDto::from_entry).collect())
+}
+
+#[tauri::command]
+pub fn update_profile(state: State<'_, AppState>, name: String) -> Result<StatusDto, String> {
+    let new_name = {
+        let mut identity = state.identity.lock_ok();
+        identity.set_profile(name, Platform::Windows);
+        identity.name.clone()
+    };
+    state.save_identity()?;
+    state.engine.lock_ok().set_device_name(new_name);
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn set_settings(
+    state: State<'_, AppState>,
+    sensitive_policy: String,
+    retention_days: u32,
+) -> Result<StatusDto, String> {
+    let policy = match sensitive_policy.as_str() {
+        "block" => SensitivePolicy::Block,
+        "allow" => SensitivePolicy::Allow,
+        other => return Err(format!("Unknown sensitive-content policy '{other}'.")),
+    };
+    if retention_days > 3650 {
+        return Err("Retention must be between 0 and 3650 days.".into());
+    }
+    let sync_policy = {
+        let mut settings = state.settings.lock_ok();
+        settings.sensitive_policy = policy;
+        settings.retention_days = retention_days;
+        settings.sync_policy()
+    };
+    state.save_settings()?;
+    // Applying the policy may trim history via retention or capacity limits.
+    state.engine.lock_ok().set_policy(sync_policy);
+    state.save_history()?;
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn open_pairing(
+    state: State<'_, AppState>,
+    ttl_secs: Option<u64>,
+) -> Result<StatusDto, String> {
+    let listen = state.listen.lock_ok().clone();
+    let Some(local_addr) = listen.local_addr else {
+        return Err(listen.error.unwrap_or_else(|| {
+            "PastePigeon is not listening for connections on this PC.".to_string()
+        }));
+    };
+    if local_addr.port() == 0 {
+        return Err("PastePigeon has no listening port.".into());
+    }
+
+    let ttl_secs = ttl_secs.unwrap_or(300).clamp(30, 3600);
+    let identity = state.identity.lock_ok().clone();
+    let host = net::advertised_addr(local_addr.port());
+    let offer = PairingOffer::new(
+        &identity,
+        host,
+        ttl_secs.saturating_mul(1000),
+        now_ms(),
+    )
+    .map_err(|e| format!("Could not create a pairing window: {e}"))?;
+    let uri = offer
+        .uri()
+        .map_err(|e| format!("Could not create a pairing link: {e}"))?
+        .to_uri();
+    let qr_svg = make_qr_svg(&uri)?;
+
+    // Replacing a window invalidates prompts from the previous one.
+    cancel_pending_pairing(&state);
+    *state.pairing.lock_ok() = Some(ActiveOffer {
+        offer,
+        uri,
+        qr_svg,
+    });
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn close_pairing(state: State<'_, AppState>) -> Result<StatusDto, String> {
+    *state.pairing.lock_ok() = None;
+    cancel_pending_pairing(&state);
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn respond_pairing(
+    state: State<'_, AppState>,
+    id: u64,
+    approve: bool,
+) -> Result<(), String> {
+    let sender = state.pending_pairing.lock_ok().remove(&id);
+    match sender {
+        Some(tx) => tx
+            .send(approve)
+            .map_err(|_| "This pairing request is no longer active.".to_string()),
+        None => Err("This pairing request is no longer active.".to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn history_action(
+    state: State<'_, AppState>,
+    action: String,
+    id: Option<String>,
+    flag: Option<bool>,
+    value: Option<String>,
+) -> Result<StatusDto, String> {
+    if action == "copy" {
+        let id = require_id(&id)?;
+        copy_item_to_clipboard(&state, &id)?;
+        return Ok(build_status(&state));
+    }
+
+    if action == "clear_unpinned" {
+        state.engine.lock_ok().history_mut().clear_unpinned();
+        state.save_history()?;
+        return Ok(build_status(&state));
+    }
+
+    let changed = {
+        let mut engine = state.engine.lock_ok();
+        let history = engine.history_mut();
+        match action.as_str() {
+            "pin" => {
+                let id = require_id(&id)?;
+                let flag = flag.ok_or_else(|| "Missing pin flag.".to_string())?;
+                history.set_pinned(&id, flag)
+            }
+            "favorite" | "favourite" => {
+                let id = require_id(&id)?;
+                let flag = flag.ok_or_else(|| "Missing favourite flag.".to_string())?;
+                history.set_favorite(&id, flag)
+            }
+            "collection" => {
+                let id = require_id(&id)?;
+                let value = value.unwrap_or_default();
+                let trimmed = value.trim();
+                history.set_collection(&id, if trimmed.is_empty() { None } else { Some(trimmed) })
+            }
+            "delete" => {
+                let id = require_id(&id)?;
+                history.remove(&id)
+            }
+            other => return Err(format!("Unknown history action '{other}'.")),
+        }
+    };
+    if !changed {
+        return Err("That history item no longer exists.".to_string());
+    }
+    state.save_history()?;
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn copy_history_item(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    copy_item_to_clipboard(&state, &id)
+}
+
+/// Copy arbitrary text (for example a pairing link) to the local clipboard
+/// without adding it to history or syncing it to peers.
+#[tauri::command]
+pub fn copy_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("There is nothing to copy.".into());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err("That text is too large to copy.".into());
+    }
+    // Prime the engine so the watcher treats the change as already known.
+    state.engine.lock_ok().prime_clipboard(Some(&text));
+    crate::clipboard::write_text(&text)
+        .map_err(|e| format!("Could not copy to the clipboard: {e}"))
+}
+
+#[tauri::command]
+pub fn forget_device(state: State<'_, AppState>, device_id: String) -> Result<StatusDto, String> {
+    {
+        let mut trust = state.trust.lock_ok();
+        if !trust.remove(&device_id) {
+            return Err("That device is not in your trusted list.".into());
+        }
+    }
+    state.save_trust()?;
+    net::close_peer_session(&state, &device_id);
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn update_permissions(
+    state: State<'_, AppState>,
+    device_id: String,
+    clipboard_sync: bool,
+    auto_apply: bool,
+    receive_files: bool,
+) -> Result<StatusDto, String> {
+    {
+        let mut trust = state.trust.lock_ok();
+        let Some(device) = trust
+            .devices
+            .iter_mut()
+            .find(|device| device.device_id == device_id)
+        else {
+            return Err("That device is not in your trusted list.".into());
+        };
+        device.permissions = DevicePermissions {
+            clipboard_sync,
+            auto_apply,
+            receive_files,
+        };
+    }
+    state.save_trust()?;
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn send_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<usize, String> {
+    if text.is_empty() {
+        return Err("Type or paste some text to send.".into());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err("That text is too large to send (the limit is 64 KiB).".into());
+    }
+    let item = {
+        let mut engine = state.engine.lock_ok();
+        engine
+            .manual_item(&text, now_ms())
+            .map_err(|e| format!("Could not prepare the item: {e}"))?
+    };
+    state.save_history()?;
+    let queued = net::broadcast_item(&app, &item);
+    let _ = app.emit("refresh", ());
+    Ok(queued)
+}
+
+#[tauri::command]
+pub fn connect_trusted_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    addr: String,
+) -> Result<(), String> {
+    let parsed: SocketAddr = addr.trim().parse().map_err(|_| {
+        "Enter the address as IP:port, for example 192.168.1.25:47823.".to_string()
+    })?;
+    {
+        let trust = state.trust.lock_ok();
+        if trust.find_by_id(&device_id).is_none() {
+            return Err("Select a trusted device first.".into());
+        }
+    }
+    net::connect_trusted_async(app, device_id, parsed);
+    Ok(())
+}
+
+fn require_id(id: &Option<String>) -> Result<String, String> {
+    id.clone()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Missing history item id.".to_string())
+}
+
+fn copy_item_to_clipboard(state: &AppState, id: &str) -> Result<(), String> {
+    let item = {
+        let engine = state.engine.lock_ok();
+        engine.history().get(id).map(|entry| entry.item.clone())
+    };
+    let Some(item) = item else {
+        return Err("That history item no longer exists.".to_string());
+    };
+    // Mark the hash before writing so the watcher does not record the copy as
+    // a brand-new local item or echo it to peers.
+    state.engine.lock_ok().note_applied_to_clipboard(&item);
+    crate::clipboard::write_text(&item.text)
+        .map_err(|e| format!("Could not copy to the clipboard: {e}"))
+}
+
+fn make_qr_svg(uri: &str) -> Result<String, String> {
+    use qrcode::render::svg;
+    use qrcode::{EcLevel, QrCode};
+
+    let code = QrCode::with_error_correction_level(uri.as_bytes(), EcLevel::M)
+        .map_err(|e| format!("Could not build the QR code: {e}"))?;
+    Ok(code
+        .render::<svg::Color>()
+        .min_dimensions(236, 236)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#0f172a"))
+        .light_color(svg::Color("#ffffff"))
+        .build())
+}

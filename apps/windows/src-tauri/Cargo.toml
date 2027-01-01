@@ -1,0 +1,36 @@
+[package]
+name = "pastepigeon"
+version = "0.1.0-alpha.1"
+description = "PastePigeon desktop app for Windows"
+authors = ["Twinion16 and PastePigeon contributors"]
+license = "MIT"
+repository = "https://github.com/Twinion16/pastepigeon"
+edition = "2021"
+rust-version = "1.80"
+
+[lib]
+name = "pastepigeon_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pigeon-core = { path = "../../../crates/pigeon-core" }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

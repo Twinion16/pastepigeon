@@ -1,0 +1,85 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { HistoryDto, StatusDto } from "./types";
+
+export async function getStatus(): Promise<StatusDto> {
+  return invoke<StatusDto>("get_status");
+}
+
+export async function getHistory(): Promise<HistoryDto[]> {
+  return invoke<HistoryDto[]>("get_history");
+}
+
+export async function updateProfile(name: string): Promise<StatusDto> {
+  return invoke<StatusDto>("update_profile", { name });
+}
+
+export async function setSettings(
+  sensitivePolicy: "block" | "allow",
+  retentionDays: number,
+): Promise<StatusDto> {
+  return invoke<StatusDto>("set_settings", {
+    sensitivePolicy,
+    retentionDays,
+  });
+}
+
+export async function openPairing(ttlSecs?: number): Promise<StatusDto> {
+  return invoke<StatusDto>("open_pairing", { ttlSecs: ttlSecs ?? null });
+}
+
+export async function closePairing(): Promise<StatusDto> {
+  return invoke<StatusDto>("close_pairing");
+}
+
+export async function respondPairing(id: number, approve: boolean): Promise<void> {
+  return invoke<void>("respond_pairing", { id, approve });
+}
+
+export async function historyAction(
+  action: string,
+  opts: { id?: string; flag?: boolean; value?: string } = {},
+): Promise<StatusDto> {
+  return invoke<StatusDto>("history_action", {
+    action,
+    id: opts.id ?? null,
+    flag: opts.flag ?? null,
+    value: opts.value ?? null,
+  });
+}
+
+export async function forgetDevice(deviceId: string): Promise<StatusDto> {
+  return invoke<StatusDto>("forget_device", { deviceId });
+}
+
+export async function updatePermissions(
+  deviceId: string,
+  clipboardSync: boolean,
+  autoApply: boolean,
+  receiveFiles: boolean,
+): Promise<StatusDto> {
+  return invoke<StatusDto>("update_permissions", {
+    deviceId,
+    clipboardSync,
+    autoApply,
+    receiveFiles,
+  });
+}
+
+export async function sendText(text: string): Promise<number> {
+  return invoke<number>("send_text", { text });
+}
+
+export async function connectTrustedDevice(
+  deviceId: string,
+  addr: string,
+): Promise<void> {
+  return invoke<void>("connect_trusted_device", { deviceId, addr });
+}
+
+export async function copyHistoryItem(id: string): Promise<void> {
+  return invoke<void>("copy_history_item", { id });
+}
+
+export async function copyText(text: string): Promise<void> {
+  return invoke<void>("copy_text", { text });
+}

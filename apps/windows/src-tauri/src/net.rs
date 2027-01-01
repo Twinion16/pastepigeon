@@ -1,0 +1,559 @@
+//! Networking: listener, incoming admission, trusted connects and the
+//! per-session event loop. All messages are end-to-end encrypted by
+//! `pigeon-core` (Noise XX / ChaCha20-Poly1305).
+
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::Duration;
+
+use pigeon_core::protocol::{AckStatus, WireMessage};
+use pigeon_core::{accept_connection, connect_trusted, now_ms};
+use pigeon_core::{
+    ActiveSession, AuthPrompt, CaptureOutcome, RemoteOutcome, Session, TrustStore,
+};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::dto::{PairingRequestEvent, ToastEvent};
+use crate::state::{AppState, LockExt, SessionCmd, SessionHandle};
+
+/// Maximum simultaneous inbound handshakes; excess connections are dropped.
+const MAX_ADMISSIONS: u64 = 16;
+/// How long the SAS prompt stays open on this PC before auto-declining.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often a session thread polls its socket for incoming frames.
+const SESSION_POLL: Duration = Duration::from_millis(25);
+
+struct ResetFlag<'a>(&'a AtomicBool);
+
+impl Drop for ResetFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CountGuard<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl Drop for CountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Best LAN address to advertise in QR codes: the local address of the
+/// default route, falling back to loopback when offline.
+pub fn advertised_addr(port: u16) -> SocketAddr {
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = socket.local_addr() {
+                if !local.ip().is_unspecified() && !local.ip().is_loopback() {
+                    return SocketAddr::new(local.ip(), port);
+                }
+            }
+        }
+    }
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+/// Accept connections forever on the bound listener.
+pub fn spawn_listener(app: AppHandle, listener: TcpListener) {
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(stream) => {
+                    let active = app.state::<AppState>().active_admissions.load(Ordering::SeqCst);
+                    if active >= MAX_ADMISSIONS {
+                        drop(stream);
+                        continue;
+                    }
+                    let app = app.clone();
+                    thread::spawn(move || handle_incoming(app, stream));
+                }
+                Err(error) => {
+                    eprintln!("pastepigeon: accept failed: {error}");
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    });
+}
+
+/// Run Noise + admission for one inbound TCP connection.
+///
+/// The blocking admission (which may include waiting up to two minutes for the
+/// user to compare the code) runs on this connection's own thread against
+/// snapshots of the identity, trust store and pairing offer so the UI never
+/// blocks. Newly paired devices are merged back into the real trust store
+/// only after the handshake succeeded and the pairing offer is still current.
+fn handle_incoming(app: AppHandle, stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let state = app.state::<AppState>();
+    let active = state.active_admissions.fetch_add(1, Ordering::SeqCst);
+    let _count_guard = CountGuard(&state.active_admissions);
+    if active >= MAX_ADMISSIONS {
+        return;
+    }
+
+    let identity = state.identity.lock_ok().clone();
+    let mut trust_snapshot = state.trust.lock_ok().clone();
+    let now = now_ms();
+    let mut offer_snapshot = state
+        .pairing
+        .lock_ok()
+        .as_ref()
+        .map(|active| active.offer.clone())
+        .filter(|offer| !offer.used && !offer.is_expired(now));
+
+    // Pairing admissions are serialized so two simultaneous scanners cannot
+    // both trigger SAS prompts against the same one-time offer.
+    let _pairing_guard = if offer_snapshot.is_some() {
+        match state
+            .pairing_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => Some(ResetFlag(&state.pairing_busy)),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
+
+    let pairing_token: Option<String> = offer_snapshot.as_ref().map(|offer| offer.token.clone());
+    let result = {
+        let mut prompt = |prompt: &AuthPrompt| request_pairing_approval(&app, prompt);
+        accept_connection(
+            stream,
+            &identity,
+            &mut trust_snapshot,
+            offer_snapshot.as_mut(),
+            now,
+            &mut prompt,
+        )
+    };
+
+    let active = match result {
+        Ok(active) => active,
+        Err(_error) => {
+            // Handshake failures (strangers, expired tokens, declined codes)
+            // are expected on an open port; never surface them as toasts.
+            return;
+        }
+    };
+
+    if active.newly_paired {
+        let now = now_ms();
+        // The offer consumed by accept_connection must still be the live offer.
+        let offer_ok = match (&pairing_token, offer_snapshot.as_ref()) {
+            (Some(token), Some(snapshot)) if snapshot.used => {
+                let mut guard = state.pairing.lock_ok();
+                match guard.as_mut() {
+                    Some(current)
+                        if current.offer.token == *token
+                            && !current.offer.used
+                            && !current.offer.is_expired(now) =>
+                    {
+                        current.offer.used = true;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !offer_ok {
+            let mut session = active.session;
+            let _ = session.send(&WireMessage::Goodbye {
+                reason: Some("pairing window closed".into()),
+            });
+            session.shutdown();
+            return;
+        }
+
+        // Merge only the newly paired device into the authoritative trust
+        // store, then persist it before the session starts exchanging data.
+        if let Ok(public_key) = active.peer.public_bytes() {
+            let mut trust = state.trust.lock_ok();
+            trust.upsert(
+                active.peer.device_id.clone(),
+                active.peer.name.clone(),
+                active.peer.platform,
+                public_key,
+                now,
+                true,
+            );
+            let snapshot = trust.clone();
+            drop(trust);
+            if let Err(error) = snapshot.save(&state.paths.trust) {
+                eprintln!("pastepigeon: saving trust store failed: {error}");
+            }
+        }
+        *state.pairing.lock_ok() = None;
+        emit_toast(&app, "success", &format!("Paired with {}.", active.peer.name));
+    }
+
+    spawn_session(&app, active);
+}
+
+/// Ask the user on this PC to confirm the 6-digit code shown on both screens.
+/// Blocks the calling admission thread until the user answers, the prompt
+/// times out, or the pairing window is closed.
+fn request_pairing_approval(app: &AppHandle, prompt: &AuthPrompt) -> bool {
+    let state = app.state::<AppState>();
+    let id = state.next_prompt_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<bool>();
+    state.pending_pairing.lock_ok().insert(id, tx);
+
+    crate::show_main_window(app);
+    let _ = app.emit(
+        "pairing-request",
+        PairingRequestEvent {
+            id,
+            sas: prompt.sas.clone(),
+            peer_name: prompt.peer_name.clone(),
+            peer_platform: prompt.peer_platform.as_str().to_string(),
+            peer_device_id: prompt.peer_device_id.clone(),
+        },
+    );
+
+    // A timeout or dropped sender counts as a decline.
+    let approved = rx.recv_timeout(PROMPT_TIMEOUT).unwrap_or_default();
+    state.pending_pairing.lock_ok().remove(&id);
+    let _ = app.emit("pairing-request-resolved", id);
+    approved
+}
+
+/// Register a freshly admitted session and start its event-loop thread.
+pub fn spawn_session(app: &AppHandle, active: ActiveSession) {
+    let state = app.state::<AppState>();
+    let session_id = state.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<SessionCmd>();
+    let handle = SessionHandle {
+        session_id,
+        peer_id: active.peer.device_id.clone(),
+        name: active.peer.name.clone(),
+        platform: active.peer.platform,
+        connected_at_ms: now_ms(),
+        tx,
+    };
+    {
+        let mut registry = state.sessions.lock_ok();
+        if let Some(previous) = registry.sessions.insert(handle.peer_id.clone(), handle) {
+            let _ = previous.tx.send(SessionCmd::Close);
+        }
+    }
+    let _ = app.emit("refresh", ());
+
+    let app = app.clone();
+    thread::spawn(move || session_loop(app, active, rx, session_id));
+}
+
+fn session_loop(app: AppHandle, active: ActiveSession, rx: Receiver<SessionCmd>, session_id: u64) {
+    let state = app.state::<AppState>();
+    let peer_id = active.peer.device_id.clone();
+    let peer_name = active.peer.name.clone();
+    let mut session = active.session;
+    let _ = session.set_nonblocking(true);
+
+    'outer: loop {
+        loop {
+            match rx.try_recv() {
+                Ok(SessionCmd::Send(message)) => {
+                    if session.send(&message).is_err() {
+                        break 'outer;
+                    }
+                }
+                Ok(SessionCmd::Close) => {
+                    let _ = session.send(&WireMessage::Goodbye {
+                        reason: Some("session closed".into()),
+                    });
+                    break 'outer;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break 'outer,
+            }
+        }
+
+        match session.try_recv::<WireMessage>() {
+            Ok(Some(message)) => {
+                if handle_peer_message(&app, &mut session, &peer_id, &peer_name, message)
+                    == ControlFlow::Break(())
+                {
+                    break 'outer;
+                }
+            }
+            Ok(None) => thread::sleep(SESSION_POLL),
+            Err(_) => break 'outer,
+        }
+    }
+
+    session.shutdown();
+    state.sessions.lock_ok().remove_if(&peer_id, session_id);
+    let _ = app.emit("refresh", ());
+}
+
+fn handle_peer_message(
+    app: &AppHandle,
+    session: &mut Session,
+    peer_id: &str,
+    peer_name: &str,
+    message: WireMessage,
+) -> ControlFlow<()> {
+    let state = app.state::<AppState>();
+    match message {
+        WireMessage::ClipboardUpdate { item } => {
+            let now = now_ms();
+            let permissions = state
+                .trust
+                .lock_ok()
+                .find_by_id(peer_id)
+                .map(|device| device.permissions.clone());
+            let Some(permissions) = permissions else {
+                // The device was forgotten while the link was still open.
+                let _ = session.send(&WireMessage::Goodbye {
+                    reason: Some("device is no longer trusted".into()),
+                });
+                return ControlFlow::Break(());
+            };
+
+            let item_id = item.id.clone();
+            let mut ack_status = AckStatus::Rejected;
+            let mut ack_reason: Option<String> = None;
+            let mut toast: Option<(&'static str, String)> = None;
+
+            if !permissions.clipboard_sync {
+                ack_reason = Some("clipboard sync is disabled for this device".into());
+            } else {
+                let (outcome, applied) = {
+                    let mut engine = state.engine.lock_ok();
+                    let outcome = engine.receive_remote(item.clone(), peer_id, now);
+                    let applied = match &outcome {
+                        // Remember the hash before writing the clipboard so the
+                        // resulting OS change notification is not captured as a
+                        // fresh local copy and echoed back to peers.
+                        RemoteOutcome::Stored { item } if permissions.auto_apply => {
+                            engine.note_applied_to_clipboard(item);
+                            true
+                        }
+                        _ => false,
+                    };
+                    (outcome, applied)
+                };
+
+                match outcome {
+                    RemoteOutcome::Stored { item } => {
+                        ack_status = AckStatus::Stored;
+                        if applied {
+                            match crate::clipboard::write_text(&item.text) {
+                                Ok(()) => {
+                                    toast = Some(("info", format!("Copied from {peer_name}.")));
+                                }
+                                Err(error) => {
+                                    // Keep engine state honest: the text is in
+                                    // history but never reached the clipboard.
+                                    state.engine.lock_ok().forget_clipboard_state();
+                                    eprintln!("pastepigeon: could not apply clipboard item: {error}");
+                                    toast = Some((
+                                        "warning",
+                                        format!(
+                                            "Received from {peer_name}, but could not update the clipboard. It is saved in history."
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            toast = Some((
+                                "info",
+                                format!("Received from {peer_name} and saved to history."),
+                            ));
+                        }
+                        if let Err(error) = state.save_history() {
+                            eprintln!("pastepigeon: {error}");
+                        }
+                    }
+                    RemoteOutcome::Duplicate => {
+                        ack_status = AckStatus::Duplicate;
+                    }
+                    RemoteOutcome::BlockedSensitive { reasons } => {
+                        ack_status = AckStatus::BlockedSensitive;
+                        ack_reason = Some(reasons.join(","));
+                        toast = Some(("warning", format!("Blocked sensitive content from {peer_name}.")));
+                    }
+                    RemoteOutcome::Rejected { reason } => {
+                        ack_status = AckStatus::Rejected;
+                        eprintln!("pastepigeon: rejected clipboard item from {peer_name}: {reason}");
+                        ack_reason = Some(reason);
+                        toast = Some((
+                            "warning",
+                            format!("Rejected an invalid clipboard item from {peer_name}."),
+                        ));
+                    }
+                }
+            }
+
+            if let Some((kind, message)) = toast {
+                emit_toast(app, kind, &message);
+            }
+            let _ = app.emit("refresh", ());
+            if session
+                .send(&WireMessage::ClipboardAck {
+                    item_id,
+                    status: ack_status,
+                    reason: ack_reason,
+                })
+                .is_err()
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        WireMessage::ClipboardAck { status, reason, .. } => {
+            let detail = reason
+                .as_deref()
+                .map(clean_reason)
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            match status {
+                AckStatus::BlockedSensitive => emit_toast(
+                    app,
+                    "warning",
+                    &format!("{peer_name} blocked a sensitive item{detail}."),
+                ),
+                AckStatus::Rejected => emit_toast(
+                    app,
+                    "warning",
+                    &format!("{peer_name} rejected an item{detail}."),
+                ),
+                AckStatus::Stored | AckStatus::Duplicate => {}
+            }
+            ControlFlow::Continue(())
+        }
+        WireMessage::Ping { nonce } => {
+            if session.send(&WireMessage::Pong { nonce }).is_err() {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        WireMessage::Pong { .. } => ControlFlow::Continue(()),
+        WireMessage::Goodbye { .. } => ControlFlow::Break(()),
+        // Handshake messages are only valid before admission.
+        WireMessage::Hello { .. } | WireMessage::HelloAck { .. } | WireMessage::SasConfirm { .. } => {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+fn clean_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(96)
+        .collect()
+}
+
+/// Locally copied clipboard text was observed by the watcher thread.
+pub fn handle_local_clipboard(app: &AppHandle, text: String) {
+    let state = app.state::<AppState>();
+    let outcome = state.engine.lock_ok().capture_local(&text, now_ms());
+    match outcome {
+        CaptureOutcome::Stored { item } => {
+            if let Err(error) = state.save_history() {
+                eprintln!("pastepigeon: {error}");
+            }
+            broadcast_item(app, &item);
+            let _ = app.emit("refresh", ());
+        }
+        CaptureOutcome::BlockedSensitive { .. } => {
+            emit_toast(
+                app,
+                "warning",
+                "Sensitive content wasn't saved or synced. Use Quick send to share it manually.",
+            );
+        }
+        CaptureOutcome::TooLarge { bytes } => {
+            emit_toast(
+                app,
+                "warning",
+                &format!(
+                    "Copied text is too large to sync ({} KiB; the limit is 64 KiB).",
+                    bytes / 1024
+                ),
+            );
+        }
+        CaptureOutcome::Empty | CaptureOutcome::Unchanged => {}
+    }
+}
+
+/// Queue a clipboard item for every connected peer with clipboard sync enabled.
+/// Returns how many live sessions were queued.
+pub fn broadcast_item(app: &AppHandle, item: &pigeon_core::ClipboardItem) -> usize {
+    let state = app.state::<AppState>();
+    let eligible: HashSet<String> = state
+        .trust
+        .lock_ok()
+        .devices
+        .iter()
+        .filter(|device| device.permissions.clipboard_sync)
+        .map(|device| device.device_id.clone())
+        .collect();
+    let targets: Vec<Sender<SessionCmd>> = {
+        let registry = state.sessions.lock_ok();
+        registry
+            .sessions
+            .values()
+            .filter(|handle| eligible.contains(&handle.peer_id))
+            .map(|handle| handle.tx.clone())
+            .collect()
+    };
+    let mut queued = 0;
+    for tx in targets {
+        if tx
+            .send(SessionCmd::Send(WireMessage::ClipboardUpdate {
+                item: item.clone(),
+            }))
+            .is_ok()
+        {
+            queued += 1;
+        }
+    }
+    queued
+}
+
+/// Connect to a trusted device's host in the background.
+pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: SocketAddr) {
+    let state = app.state::<AppState>();
+    let identity = state.identity.lock_ok().clone();
+    let trust: TrustStore = state.trust.lock_ok().clone();
+
+    thread::spawn(move || match connect_trusted(addr, &device_id, &identity, &trust, now_ms()) {
+        Ok(active) => {
+            let name = active.peer.name.clone();
+            spawn_session(&app, active);
+            emit_toast(&app, "success", &format!("Secure link established with {name}."));
+        }
+        Err(error) => {
+            emit_toast(&app, "error", &format!("Could not connect: {error}"));
+        }
+    });
+}
+
+/// Close a live session and remove it from the registry (used when a device
+/// is forgotten).
+pub fn close_peer_session(state: &AppState, device_id: &str) {
+    let mut registry = state.sessions.lock_ok();
+    registry.close_peer(device_id);
+    registry.sessions.remove(device_id);
+}
+
+pub fn emit_toast(app: &AppHandle, kind: &'static str, message: &str) {
+    let _ = app.emit(
+        "toast",
+        ToastEvent {
+            kind,
+            message: message.to_string(),
+        },
+    );
+}
