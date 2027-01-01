@@ -10,6 +10,7 @@ use crate::identity::{device_id_from_public, sanitize_name, Identity, Platform};
 use crate::pairing::PairingUri;
 use crate::protocol::{WireMessage, PROTOCOL_VERSION};
 use crate::session::Session;
+use crate::transfer::{supported_capabilities, FILE_TRANSFER_CAPABILITY};
 use crate::trust::{TrustStore, TrustedDevice};
 use crate::{Error, Result};
 
@@ -40,6 +41,19 @@ pub struct ActiveSession {
     pub peer: TrustedDevice,
     pub newly_paired: bool,
     pub sas: String,
+    /// Optional extension tokens the peer advertised in `hello`/`hello_ack`.
+    pub peer_capabilities: Vec<String>,
+}
+
+impl ActiveSession {
+    pub fn peer_supports(&self, capability: &str) -> bool {
+        self.peer_capabilities.iter().any(|c| c == capability)
+    }
+
+    /// Whether the peer advertised the v1 file transfer extension.
+    pub fn supports_file_transfer(&self) -> bool {
+        self.peer_supports(FILE_TRANSFER_CAPABILITY)
+    }
 }
 
 /// Time-limited, single-use pairing window opened on the host.
@@ -127,6 +141,7 @@ fn send_reject(session: &mut Session, identity: &Identity, reason: &str) -> Resu
         pairing_required: false,
         trusted: false,
         reason: Some(reason.to_string()),
+        capabilities: supported_capabilities(),
     })
 }
 
@@ -167,6 +182,7 @@ pub fn accept_connection(
         device_name,
         platform,
         pairing_token,
+        capabilities: peer_capabilities,
     } = hello
     else {
         return Err(reject(&mut session, identity, "expected_hello"));
@@ -195,6 +211,7 @@ pub fn accept_connection(
                 pairing_required: false,
                 trusted: true,
                 reason: None,
+                capabilities: supported_capabilities(),
             })?;
             session.set_read_timeout(None)?;
             Ok(ActiveSession {
@@ -202,6 +219,7 @@ pub fn accept_connection(
                 peer: device,
                 newly_paired: false,
                 sas,
+                peer_capabilities,
             })
         }
         Some(token) => {
@@ -221,6 +239,7 @@ pub fn accept_connection(
                 pairing_required: true,
                 trusted: false,
                 reason: None,
+                capabilities: supported_capabilities(),
             })?;
 
             let prompt_info = AuthPrompt {
@@ -259,6 +278,7 @@ pub fn accept_connection(
                 peer: device,
                 newly_paired: true,
                 sas,
+                peer_capabilities,
             })
         }
     }
@@ -292,6 +312,7 @@ pub fn connect_to_host(
         device_name: identity.name.clone(),
         platform: identity.platform.as_str().into(),
         pairing_token: Some(uri.token.clone()),
+        capabilities: supported_capabilities(),
     })?;
 
     let ack: WireMessage = session.recv()?;
@@ -304,6 +325,7 @@ pub fn connect_to_host(
         pairing_required,
         trusted,
         reason,
+        capabilities: peer_capabilities,
     } = ack
     else {
         return Err(Error::Protocol("expected hello_ack".into()));
@@ -357,6 +379,7 @@ pub fn connect_to_host(
             peer: device,
             newly_paired: true,
             sas,
+            peer_capabilities,
         })
     } else if trusted {
         // The host already trusts us; only accept that if we also trust the
@@ -375,6 +398,7 @@ pub fn connect_to_host(
             peer: existing,
             newly_paired: false,
             sas,
+            peer_capabilities,
         })
     } else {
         Err(Error::Rejected(
@@ -414,6 +438,7 @@ pub fn connect_trusted(
         device_name: identity.name.clone(),
         platform: identity.platform.as_str().into(),
         pairing_token: None,
+        capabilities: supported_capabilities(),
     })?;
 
     let ack: WireMessage = session.recv()?;
@@ -424,6 +449,7 @@ pub fn connect_trusted(
         pairing_required,
         trusted,
         reason,
+        capabilities: peer_capabilities,
         ..
     } = ack
     else {
@@ -447,6 +473,7 @@ pub fn connect_trusted(
         peer: host,
         newly_paired: false,
         sas,
+        peer_capabilities,
     })
 }
 

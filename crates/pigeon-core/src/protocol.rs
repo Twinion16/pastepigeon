@@ -34,6 +34,10 @@ pub enum WireMessage {
         device_name: String,
         platform: String,
         pairing_token: Option<String>,
+        /// Optional extension tokens (for example `file_transfer_v1`).
+        /// Older peers ignore the field.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     HelloAck {
         protocol: String,
@@ -44,6 +48,8 @@ pub enum WireMessage {
         pairing_required: bool,
         trusted: bool,
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     SasConfirm {
         approved: bool,
@@ -54,6 +60,36 @@ pub enum WireMessage {
     ClipboardAck {
         item_id: String,
         status: AckStatus,
+        reason: Option<String>,
+    },
+    /// File transfer extension (`file_transfer_v1`): sender offers a file.
+    FileOffer {
+        transfer_id: String,
+        name: String,
+        size: u64,
+        blake3: String,
+    },
+    /// Receiver accepts or rejects an offer.
+    FileResponse {
+        transfer_id: String,
+        accepted: bool,
+        reason: Option<String>,
+    },
+    /// One ordered chunk of a file; `data` is base64 of at most 44 KiB.
+    FileChunk {
+        transfer_id: String,
+        index: u64,
+        data: String,
+    },
+    /// Sender signals that every byte has been sent.
+    FileComplete {
+        transfer_id: String,
+    },
+    /// Receiver reports the verified result of a transfer.
+    FileResult {
+        transfer_id: String,
+        ok: bool,
+        saved_name: Option<String>,
         reason: Option<String>,
     },
     Ping {

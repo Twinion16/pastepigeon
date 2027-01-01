@@ -26,8 +26,8 @@ use pigeon_core::model::ContentKind;
 use pigeon_core::protocol::AckStatus;
 use pigeon_core::{
     accept_connection, connect_to_host, connect_trusted, now_ms, AuthPrompt, ClipboardItem,
-    PairingOffer, PairingUri, RemoteOutcome, Result, Session, SyncEngine, SyncPolicy, TrustStore,
-    TrustedDevice, WireMessage, PROTOCOL_VERSION,
+    FileOffer, FileReceiver, OutgoingFile, PairingOffer, PairingUri, RemoteOutcome, Result,
+    Session, SyncEngine, SyncPolicy, TrustStore, TrustedDevice, WireMessage, PROTOCOL_VERSION,
 };
 
 const DEFAULT_BIND: &str = "0.0.0.0:47823";
@@ -90,6 +90,7 @@ fn run(raw: Vec<String>) -> std::result::Result<(), String> {
         "host" => cmd_host(&data_dir, rest),
         "join" => cmd_join(&data_dir, rest),
         "send" => cmd_send(&data_dir, rest),
+        "send-file" => cmd_send_file(&data_dir, rest),
         "discover" => cmd_discover(&data_dir, rest),
         other => Err(format!("unknown command '{other}'. Run `pigeon --help`.")),
     }
@@ -111,6 +112,7 @@ COMMANDS:
     host        Listen for pairing/trusted connections and receive clipboard items
     join        Pair with a host using a pastepigeon:// URI
     send        Send clipboard text to an already-trusted host
+    send-file   Send a file (up to 50 MiB) to an already-trusted host
     discover    List trusted devices that answer on the local network
     help        Show this help
 
@@ -461,6 +463,7 @@ fn handle_wire_message(
     message: WireMessage,
     session: &mut Session,
     state: &mut State,
+    receiver: &mut FileReceiver,
     peer: &TrustedDevice,
     wait_ack_for: Option<&str>,
 ) -> Result<bool> {
@@ -546,6 +549,88 @@ fn handle_wire_message(
             let _ = io::stdout().flush();
             Ok(wait_ack_for == Some(item_id.as_str()))
         }
+        WireMessage::FileOffer {
+            transfer_id,
+            name,
+            size,
+            blake3,
+        } => {
+            let offer = FileOffer {
+                transfer_id: transfer_id.clone(),
+                name,
+                size,
+                blake3,
+            };
+            let reply = receiver.handle_offer(&offer, peer.permissions.receive_files);
+            match &reply {
+                WireMessage::FileResponse { accepted: true, .. } => {
+                    println!(
+                        "[file] receiving {:?} ({} bytes) from {} (id={})",
+                        offer.name, offer.size, peer.name, transfer_id
+                    );
+                }
+                WireMessage::FileResponse {
+                    accepted: false,
+                    reason,
+                    ..
+                } => {
+                    println!(
+                        "FILE_REJECTED id={} reason={}",
+                        transfer_id,
+                        reason.clone().unwrap_or_default()
+                    );
+                }
+                _ => {}
+            }
+            let _ = io::stdout().flush();
+            session.send(&reply)?;
+            Ok(false)
+        }
+        WireMessage::FileChunk {
+            transfer_id,
+            index,
+            data,
+        } => {
+            if let Some(abort) = receiver.handle_chunk(&transfer_id, index, &data) {
+                if let WireMessage::FileResult { reason, .. } = &abort {
+                    println!(
+                        "FILE_FAILED id={} reason={}",
+                        transfer_id,
+                        reason.clone().unwrap_or_default()
+                    );
+                    let _ = io::stdout().flush();
+                }
+                session.send(&abort)?;
+            }
+            Ok(false)
+        }
+        WireMessage::FileComplete { transfer_id } => {
+            let (result, saved) = receiver.handle_complete(&transfer_id);
+            if let Some(path) = saved {
+                println!(
+                    "FILE_SAVED id={} name={:?} bytes={} path={:?}",
+                    transfer_id,
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path.metadata().map(|m| m.len()).unwrap_or(0),
+                    path.display().to_string()
+                );
+            } else if let WireMessage::FileResult { reason, .. } = &result {
+                println!(
+                    "FILE_FAILED id={} reason={}",
+                    transfer_id,
+                    reason.clone().unwrap_or_default()
+                );
+            }
+            let _ = io::stdout().flush();
+            session.send(&result)?;
+            Ok(false)
+        }
+        WireMessage::FileResponse { .. } | WireMessage::FileResult { .. } => {
+            println!("[ignored] unexpected file control message after session admission");
+            Ok(false)
+        }
         WireMessage::Ping { nonce } => {
             session.send(&WireMessage::Pong { nonce })?;
             Ok(false)
@@ -606,14 +691,16 @@ fn announce_session(active: &ActiveSession) {
 fn serve(
     active: &mut ActiveSession,
     state: &mut State,
+    receiver: &mut FileReceiver,
     wait_ack_for: Option<String>,
 ) -> Result<()> {
-    var_loop(active, state, wait_ack_for)
+    var_loop(active, state, receiver, wait_ack_for)
 }
 
 fn var_loop(
     active: &mut ActiveSession,
     state: &mut State,
+    receiver: &mut FileReceiver,
     wait_ack_for: Option<String>,
 ) -> Result<()> {
     loop {
@@ -634,6 +721,7 @@ fn var_loop(
             message,
             &mut active.session,
             state,
+            receiver,
             &active.peer,
             wait_ack_for.as_deref(),
         )?;
@@ -727,6 +815,7 @@ fn cmd_host(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
             "sensitive",
             "max-sessions",
             "discovery-port",
+            "save-dir",
         ],
     )?;
     if args.has("help") {
@@ -745,6 +834,7 @@ USAGE: pigeon host [options]
   --max-sessions <n>    Exit after n sessions
   --discover            Answer LAN discovery probes for this host
   --discovery-port <p>  UDP port for --discover (default {DEFAULT_DISCOVERY_PORT})
+  --save-dir <dir>      Folder for received files (default <data-dir>/received)
 "
         );
         return Ok(());
@@ -777,6 +867,11 @@ USAGE: pigeon host [options]
         state.identity.set_profile(name, state.identity.platform);
         state.save_identity()?;
     }
+    let save_dir = args
+        .value("save-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.dir.join("received"));
+    let mut receiver = FileReceiver::new(save_dir);
     if let Some(mode) = args.value("sensitive") {
         let policy = match mode {
             "block" => pigeon_core::SensitivePolicy::Block,
@@ -885,9 +980,10 @@ USAGE: pigeon host [options]
         let _ = active
             .session
             .set_read_timeout(Some(Duration::from_secs(60 * 30)));
-        if let Err(e) = serve(&mut active, &mut state, sent_id.clone()) {
+        if let Err(e) = serve(&mut active, &mut state, &mut receiver, sent_id.clone()) {
             println!("SESSION_ERROR {e}");
         }
+        receiver.cancel_active();
         let _ = active.session.send(&WireMessage::Goodbye {
             reason: Some("host closing".into()),
         });
@@ -957,7 +1053,9 @@ USAGE: pigeon join <pastepigeon://pair?...> [options]
         None => None,
     };
 
-    serve(&mut active, &mut state, sent_id).map_err(|e| e.to_string())?;
+    let mut receiver = FileReceiver::new(state.dir.join("received"));
+    serve(&mut active, &mut state, &mut receiver, sent_id).map_err(|e| e.to_string())?;
+    receiver.cancel_active();
     let _ = active.session.send(&WireMessage::Goodbye {
         reason: Some("client closing".into()),
     });
@@ -1001,6 +1099,55 @@ fn discover_peer(
     ))
 }
 
+/// Resolve the target host address and device id from an explicit `IP:port`
+/// positional or from a LAN discovery probe (`--discover`).
+fn resolve_send_target(
+    args: &Args,
+    state: &State,
+) -> std::result::Result<(SocketAddr, String), String> {
+    let discover = args.has("discover");
+    match (args.positionals.first(), discover) {
+        (Some(_), true) => Err("give either a host address or --discover, not both".into()),
+        (None, false) => {
+            Err("usage: <host-address> --device <id> (or --discover --device <id>)".into())
+        }
+        (Some(addr_text), false) => {
+            let addr: SocketAddr = addr_text.parse().map_err(|_| {
+                "host address must be IP:port (for example 192.168.1.20:47823)".to_string()
+            })?;
+            let Some(prefix) = args.value("device") else {
+                return Err(
+                    "specify --device <host-device-id> (run `pigeon devices` on the host)".into(),
+                );
+            };
+            Ok((addr, resolve_device(&state.trust, prefix)?))
+        }
+        (None, true) => {
+            let Some(prefix) = args.value("device") else {
+                return Err("--device is required with --discover".into());
+            };
+            let host_id = resolve_device(&state.trust, prefix)?;
+            let port = parse_discovery_port(args)?;
+            if port == 0 {
+                return Err("discovery-port must be between 1 and 65535".into());
+            }
+            let timeout = Duration::from_secs_f64(parse_timeout_secs(args, 3.0)?);
+            let peer = discover_peer(
+                &state.trust,
+                &state.identity.device_id(),
+                &host_id,
+                port,
+                timeout,
+            )?;
+            println!(
+                "DISCOVERED device_id={} addr={} name={:?}",
+                peer.device_id, peer.addr, peer.name
+            );
+            Ok((peer.addr, host_id))
+        }
+    }
+}
+
 fn cmd_send(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
     let args = Args::parse(raw, &["text", "device", "discovery-port", "timeout"])?;
     if args.has("help") {
@@ -1023,60 +1170,16 @@ The host must be running `pigeon host` and must already trust this device.
     let Some(text) = args.value("text") else {
         return Err("--text is required".into());
     };
-    let discover = args.has("discover");
     let mut state = State::load(dir)?;
-
-    let (addr, host_id) = match (args.positionals.first(), discover) {
-        (Some(_), true) => {
-            return Err("give either a host address or --discover, not both".into());
-        }
-        (None, false) => {
-            return Err(
-                "usage: pigeon send <host-address> --text <text> --device <id> (or --discover --device <id> --text <text>)"
-                    .into(),
-            );
-        }
-        (Some(addr_text), false) => {
-            let addr: SocketAddr = addr_text.parse().map_err(|_| {
-                "host address must be IP:port (for example 192.168.1.20:47823)".to_string()
-            })?;
-            let Some(prefix) = args.value("device") else {
-                return Err(
-                    "specify --device <host-device-id> (run `pigeon devices` on the host)".into(),
-                );
-            };
-            (addr, resolve_device(&state.trust, prefix)?)
-        }
-        (None, true) => {
-            let Some(prefix) = args.value("device") else {
-                return Err("--device is required with --discover".into());
-            };
-            let host_id = resolve_device(&state.trust, prefix)?;
-            let port = parse_discovery_port(&args)?;
-            if port == 0 {
-                return Err("discovery-port must be between 1 and 65535".into());
-            }
-            let timeout = Duration::from_secs_f64(parse_timeout_secs(&args, 3.0)?);
-            let peer = discover_peer(
-                &state.trust,
-                &state.identity.device_id(),
-                &host_id,
-                port,
-                timeout,
-            )?;
-            println!(
-                "DISCOVERED device_id={} addr={} name={:?}",
-                peer.device_id, peer.addr, peer.name
-            );
-            (peer.addr, host_id)
-        }
-    };
+    let (addr, host_id) = resolve_send_target(&args, &state)?;
 
     let mut active = connect_trusted(addr, &host_id, &state.identity, &state.trust, now_ms())
         .map_err(|e| format!("trusted connect failed: {e}"))?;
     announce_session(&active);
     let sent_id = send_item(&mut active.session, &mut state, text).map_err(|e| e.to_string())?;
-    serve(&mut active, &mut state, sent_id).map_err(|e| e.to_string())?;
+    let mut receiver = FileReceiver::new(state.dir.join("received"));
+    serve(&mut active, &mut state, &mut receiver, sent_id).map_err(|e| e.to_string())?;
+    receiver.cancel_active();
     let _ = active.session.send(&WireMessage::Goodbye {
         reason: Some("client closing".into()),
     });
@@ -1084,6 +1187,182 @@ The host must be running `pigeon host` and must already trust this device.
     state.save_history()?;
     println!("HISTORY_COUNT={}", state.engine.history().len());
     Ok(())
+}
+
+fn cmd_send_file(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
+    let args = Args::parse(raw, &["file", "device", "discovery-port", "timeout"])?;
+    if args.has("help") {
+        println!(
+            "\
+USAGE:
+    pigeon send-file <host-address> --file <path> --device <device-id-or-prefix>
+    pigeon send-file --discover --device <device-id-or-prefix> --file <path> [options]
+
+Sends one regular file (up to 50 MiB) over the encrypted session. The receiver
+must support file_transfer_v1 and allow files from this device.
+  --file <path>          Local file to send (required)
+  --device <id>          Host device id or unique prefix (required)
+  --discover             Find the host on the local network instead of using an address
+  --discovery-port <p>   UDP discovery port for --discover (default {DEFAULT_DISCOVERY_PORT})
+  --timeout <seconds>    How long --discover waits for the host (default 3)
+"
+        );
+        return Ok(());
+    }
+    let Some(file_path) = args.value("file").map(PathBuf::from) else {
+        return Err("--file is required".into());
+    };
+    let state = State::load(dir)?;
+    let (addr, host_id) = resolve_send_target(&args, &state)?;
+    let mut outgoing =
+        OutgoingFile::open(&file_path).map_err(|e| format!("cannot send file: {e}"))?;
+    let offer = outgoing.offer().clone();
+
+    let mut active = connect_trusted(addr, &host_id, &state.identity, &state.trust, now_ms())
+        .map_err(|e| format!("trusted connect failed: {e}"))?;
+    announce_session(&active);
+    let outcome = if !active.supports_file_transfer() {
+        Err("the peer does not support file transfer (file_transfer_v1 capability missing); update both devices".to_string())
+    } else {
+        transfer_file(&mut active.session, &offer, &mut outgoing)
+    };
+    let _ = active.session.send(&WireMessage::Goodbye {
+        reason: Some("client closing".into()),
+    });
+    active.session.shutdown();
+    outcome
+}
+
+/// Drive one file transfer on an already-admitted session and wait for the
+/// receiver's final verdict.
+fn transfer_file(
+    session: &mut Session,
+    offer: &FileOffer,
+    outgoing: &mut OutgoingFile,
+) -> std::result::Result<(), String> {
+    println!(
+        "FILE_OFFERED id={} name={:?} size={} blake3={}",
+        offer.transfer_id, offer.name, offer.size, offer.blake3
+    );
+    let _ = io::stdout().flush();
+    session
+        .send(&outgoing.offer_message())
+        .map_err(|e| format!("cannot send file offer: {e}"))?;
+
+    loop {
+        match session.recv::<WireMessage>() {
+            Ok(WireMessage::FileResponse {
+                transfer_id,
+                accepted,
+                reason,
+            }) if transfer_id == offer.transfer_id => {
+                if !accepted {
+                    let reason = reason.unwrap_or_else(|| "receiver declined".into());
+                    println!(
+                        "FILE_RESULT id={} ok=false saved_name= reason={}",
+                        offer.transfer_id, reason
+                    );
+                    let _ = io::stdout().flush();
+                    return Err(format!("the peer rejected the file: {reason}"));
+                }
+                println!("FILE_ACCEPTED id={}", offer.transfer_id);
+                break;
+            }
+            Ok(WireMessage::FileResult { ok, reason, .. }) => {
+                let reason = reason.unwrap_or_default();
+                println!(
+                    "FILE_RESULT id={} ok={} saved_name= reason={}",
+                    offer.transfer_id, ok, reason
+                );
+                let _ = io::stdout().flush();
+                return Err(format!("file transfer failed: {reason}"));
+            }
+            Ok(WireMessage::Ping { nonce }) => {
+                session
+                    .send(&WireMessage::Pong { nonce })
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(WireMessage::Goodbye { reason }) => {
+                return Err(format!(
+                    "peer closed the session: {}",
+                    reason.unwrap_or_default()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "connection lost while waiting for the file response: {e}"
+                ));
+            }
+        }
+    }
+    let _ = io::stdout().flush();
+
+    let mut chunks = 0u64;
+    while let Some(chunk) = outgoing
+        .next_chunk()
+        .map_err(|e| format!("cannot read the file: {e}"))?
+    {
+        session
+            .send(&chunk)
+            .map_err(|e| format!("connection lost while sending file chunks: {e}"))?;
+        chunks += 1;
+    }
+    session
+        .send(&outgoing.complete_message())
+        .map_err(|e| format!("cannot send file completion: {e}"))?;
+    println!(
+        "FILE_SENT id={} chunks={} bytes={}",
+        offer.transfer_id,
+        chunks,
+        outgoing.bytes_sent()
+    );
+    let _ = io::stdout().flush();
+
+    loop {
+        match session.recv::<WireMessage>() {
+            Ok(WireMessage::FileResult {
+                transfer_id,
+                ok,
+                saved_name,
+                reason,
+            }) if transfer_id == offer.transfer_id => {
+                println!(
+                    "FILE_RESULT id={} ok={} saved_name={} reason={}",
+                    offer.transfer_id,
+                    ok,
+                    saved_name.unwrap_or_default(),
+                    reason.clone().unwrap_or_default()
+                );
+                let _ = io::stdout().flush();
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "file transfer failed: {}",
+                        reason.unwrap_or_else(|| "receiver reported an error".into())
+                    ))
+                };
+            }
+            Ok(WireMessage::Ping { nonce }) => {
+                session
+                    .send(&WireMessage::Pong { nonce })
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(WireMessage::Goodbye { reason }) => {
+                return Err(format!(
+                    "peer closed the session: {}",
+                    reason.unwrap_or_default()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "connection lost while waiting for the file result: {e}"
+                ));
+            }
+        }
+    }
 }
 
 fn resolve_device(trust: &TrustStore, prefix: &str) -> std::result::Result<String, String> {

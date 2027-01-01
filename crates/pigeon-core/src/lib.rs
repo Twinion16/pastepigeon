@@ -10,6 +10,7 @@
 //! * trusted device store and clipboard history
 //! * loop-safe clipboard sync engine
 //! * local-network discovery of trusted devices (unauthenticated hint only)
+//! * chunked, integrity-checked file transfer over encrypted sessions
 
 pub mod connection;
 pub mod crypto;
@@ -23,6 +24,7 @@ pub mod protocol;
 pub mod sensitive;
 pub mod session;
 pub mod sync;
+pub mod transfer;
 pub mod trust;
 
 pub use connection::{
@@ -43,4 +45,8 @@ pub use protocol::{AckStatus, WireMessage, PROTOCOL_VERSION};
 pub use sensitive::{assess_sensitivity, SensitivityReport};
 pub use session::Session;
 pub use sync::{CaptureOutcome, RemoteOutcome, SensitivePolicy, SyncEngine, SyncPolicy};
+pub use transfer::{
+    sanitize_file_name, supported_capabilities, FileOffer, FileReceiver, OutgoingFile,
+    FILE_CHUNK_BYTES, FILE_TRANSFER_CAPABILITY, MAX_FILE_BYTES,
+};
 pub use trust::{DevicePermissions, TrustStore, TrustedDevice};

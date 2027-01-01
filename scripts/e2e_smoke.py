@@ -12,6 +12,8 @@ Covers:
   * sensitive-content blocking end to end
   * rejection of an untrusted device that knows the host key
   * LAN discovery probe/announce and `pigeon send --discover`
+  * file transfer (`pigeon send-file`): multi-chunk file and zero-byte file,
+    integrity verified by the receiver, saved under the requested folder
 """
 import os
 import re
@@ -32,6 +34,16 @@ if not os.path.exists(EXE):
 
 def run(args, **kw):
     return subprocess.run([EXE, *args], capture_output=True, text=True, timeout=30, **kw)
+
+
+SPAWNED = []
+
+
+def spawn(args, **kw):
+    """Start a host process and make sure it is reaped even if a check fails."""
+    proc = subprocess.Popen(args, **kw)
+    SPAWNED.append(proc)
+    return proc
 
 
 def free_udp_port():
@@ -60,7 +72,7 @@ def main():
     guest_dir = os.path.join(root, "guest")
     try:
         # 1. Pairing + bidirectional clipboard exchange.
-        host = subprocess.Popen(
+        host = spawn(
             [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--pair",
              "--yes", "--once", "--send", "hello from host PC"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -89,7 +101,7 @@ def main():
         print(f"[ok] pairing + SAS {mh.group(1)} + encrypted exchange")
 
         # 2. Trusted reconnect without pairing token.
-        host2 = subprocess.Popen(
+        host2 = spawn(
             [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--once",
              "--send", "reply from host"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -107,7 +119,7 @@ def main():
         print("[ok] trusted reconnect without pairing")
 
         # 3. Sensitive content is blocked end to end.
-        host3 = subprocess.Popen(
+        host3 = spawn(
             [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--once"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
@@ -125,7 +137,7 @@ def main():
         stranger_dir = os.path.join(root, "stranger")
         run(["--data-dir", stranger_dir, "info"])
         shutil.copyfile(os.path.join(guest_dir, "trust.json"), os.path.join(stranger_dir, "trust.json"))
-        host4 = subprocess.Popen(
+        host4 = spawn(
             [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0", "--once"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
@@ -141,7 +153,7 @@ def main():
 
         # 5. LAN discovery: a trusted host answers UDP probes and send --discover works.
         discovery_port = free_udp_port()
-        host5 = subprocess.Popen(
+        host5 = spawn(
             [EXE, "--data-dir", host_dir, "host", "--bind", "0.0.0.0:0",
              "--discover", "--discovery-port", str(discovery_port), "--once",
              "--send", "reply via discovery"],
@@ -167,8 +179,58 @@ def main():
         assert open(os.path.join(guest_dir, "clipboard.txt"), encoding="utf-8").read() == "reply via discovery"
         print("[ok] LAN discovery: trusted host found and used without an address")
 
+        # 6. File transfer over the encrypted session: a multi-chunk binary
+        # file and a zero-byte file, received into --save-dir.
+        recv_dir = os.path.join(root, "received")
+        src_dir = os.path.join(root, "outbox")
+        os.makedirs(src_dir, exist_ok=True)
+        big_path = os.path.join(src_dir, "report.bin")
+        big_data = os.urandom(48 * 1024 * 2 + 1234)
+        with open(big_path, "wb") as f:
+            f.write(big_data)
+        empty_path = os.path.join(src_dir, "empty.txt")
+        open(empty_path, "wb").close()
+
+        host6 = spawn(
+            [EXE, "--data-dir", host_dir, "host", "--bind", "127.0.0.1:0",
+             "--max-sessions", "2", "--save-dir", recv_dir],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        m, h6_lines = wait_for_line(host6, r"LISTENING addr=(\S+)")
+        addr6 = m.group(1)
+        send_big = run(["--data-dir", guest_dir, "send-file", addr6, "--device", hid,
+                        "--file", big_path])
+        assert send_big.returncode == 0, send_big.stdout + send_big.stderr
+        assert "FILE_ACCEPTED" in send_big.stdout, send_big.stdout
+        assert "chunks=3" in send_big.stdout, send_big.stdout
+        assert "FILE_RESULT" in send_big.stdout and "ok=true" in send_big.stdout, send_big.stdout
+        assert "saved_name=report.bin" in send_big.stdout, send_big.stdout
+        with open(os.path.join(recv_dir, "report.bin"), "rb") as f:
+            assert f.read() == big_data, "received file content differs from the sent file"
+
+        send_empty = run(["--data-dir", guest_dir, "send-file", addr6, "--device", hid,
+                          "--file", empty_path])
+        assert send_empty.returncode == 0, send_empty.stdout + send_empty.stderr
+        assert "chunks=0" in send_empty.stdout, send_empty.stdout
+        assert "ok=true" in send_empty.stdout and "saved_name=empty.txt" in send_empty.stdout, send_empty.stdout
+        h6_out, _ = host6.communicate(timeout=30)
+        h6_text = "\n".join(h6_lines) + h6_out
+        assert host6.returncode == 0, h6_text
+        assert "FILE_SAVED" in h6_text and "report.bin" in h6_text, h6_text
+        assert os.path.getsize(os.path.join(recv_dir, "empty.txt")) == 0
+        leftover = [n for n in os.listdir(recv_dir) if n.endswith(".part")]
+        assert not leftover, f"temporary part files left behind: {leftover}"
+        print("[ok] file transfer: multi-chunk + zero-byte files verified and saved")
+
         print("ALL E2E CHECKS PASSED")
     finally:
+        for proc in SPAWNED:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
         shutil.rmtree(root, ignore_errors=True)
 
 
