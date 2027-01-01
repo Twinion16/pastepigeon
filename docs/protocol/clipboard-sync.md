@@ -14,14 +14,14 @@ This document is the normative description of how two PastePigeon devices pair a
 - Mutual authentication and end-to-end confidentiality/integrity for every clipboard item using a single, well-reviewed Noise suite.
 - First-time pairing by QR code or link with an explicit, user-verified 6-digit short authentication string (SAS) on **both** devices.
 - Trusted reconnects that do not require re-pairing.
-- Loop-safe bidirectional text sync with per-device permissions.
+- Loop-safe bidirectional text sync and opt-in file transfer (`file_transfer_v1`, §14) with per-device permissions.
 - Small, auditable surface: pairwise sessions, one JSON message per encrypted Noise frame, no custom cryptography.
 
 **Non-goals for v1**
 
-- Images, files, rich clipboard formats (planned for later protocol versions).
+- Images and rich clipboard formats (planned for later protocol versions).
 - Multi-hop relay, NAT traversal, store-and-forward servers. v1 runs directly over TCP on a LAN or reachable VPN.
-- Discovery (mDNS). Users supply the host address via the pairing link or the devices list.
+- mDNS/service-record discovery and cross-subnet discovery. A lightweight UDP broadcast probe/announce hint is implemented instead (§13); otherwise users supply the host address via the pairing link or the devices list.
 - Group/mesh sessions. Every session is strictly pairwise.
 - Hiding traffic metadata (IP addresses, timing, message sizes, and the fact that two devices talk) from the local network.
 
@@ -77,7 +77,7 @@ All parameter values are percent-encoded with the non-alphanumeric set (`.` beco
 - **Roles:** the accepting side (`host`, Noise responder / XX initiator pattern-wise the **responder**) and the connecting side (`guest`, Noise **initiator**). Note the Noise term "initiator" is the connecting device.
 - **Framing:** every message is preceded by a 4-byte big-endian unsigned length.
   - During the handshake, frames are raw Noise handshake messages capped at `MAX_HANDSHAKE_FRAME_BYTES = 4096` bytes.
-  - After the handshake, each frame is one Noise transport ciphertext carrying one JSON `WireMessage`; plaintext is capped at `MAX_MESSAGE_BYTES = 131072` (128 KiB) and the wire frame at `MAX_FRAME_BYTES = 131136` bytes. Zero-length frames are a protocol error. A length larger than the applicable cap must be rejected before allocating the buffer.
+  - After the handshake, each frame is one Noise transport ciphertext carrying one JSON `WireMessage`; plaintext is capped at `MAX_MESSAGE_BYTES = 131072` (128 KiB) and the wire frame at `MAX_FRAME_BYTES = 131136` bytes. Zero-length frames are a protocol error. A length larger than the applicable cap must be rejected before allocating the buffer. Independently, a Noise transport message cannot exceed 65535 bytes, so every JSON message (including file chunks) must serialize to less than that; file chunks are sized accordingly (§14).
 - **Timeouts:** connect (8 s), handshake read/write (20 s) in the core. After admission, the CLI bounds idle sessions (30 min); the Windows app keeps sessions open while the peer stays connected.
 - **Direction:** messages are independent; request/response pairs (`ClipboardUpdate`/`ClipboardAck`, `Ping`/`Pong`) may be interleaved with unrelated messages.
 
@@ -94,7 +94,7 @@ guest (Noise initiator)                              host (Noise responder)
   ── s, se ──────────────────────────────────────────▶
   ══════ both derive handshake_hash → SAS (6 digits) ══════
   ── Hello {protocol, device_id, name, platform,
-            pairing_token} ──────────────────────────▶
+            pairing_token, capabilities?} ─────────────▶
   ◀─────────────────────────── HelloAck {accepted, …}
   ... pairing only: SasConfirm exchange, see §5.2 ...
 ```
@@ -112,9 +112,12 @@ After the handshake, the guest sends **`Hello`** over the encrypted channel:
   "device_id": "…32 hex…",
   "device_name": "My phone",
   "platform": "android",
-  "pairing_token": "…base64url 16 bytes, or null…"
+  "pairing_token": "…base64url 16 bytes, or null…",
+  "capabilities": ["file_transfer_v1"]
 }
 ```
+
+`capabilities` is optional (absent means none) and lists extension tokens the sender supports; unknown tokens are ignored. It does not change admission or trust. The reference implementation advertises `file_transfer_v1` (§14).
 
 The host checks:
 
@@ -138,11 +141,12 @@ Rejections are sent as `HelloAck { accepted: false, reason: "<code>" }` over the
   "accepted": true,
   "pairing_required": true,
   "trusted": false,
-  "reason": null
+  "reason": null,
+  "capabilities": ["file_transfer_v1"]
 }
 ```
 
-`HelloAck` is not itself encrypted proof of the host key — that proof is the Noise handshake, with the guest pinning the expected host key from either the pairing link (`pk`) or the trust store entry for the requested `host_device_id`.
+`HelloAck` echoes the host's own `capabilities` with the same optional semantics as `Hello`. It is not itself encrypted proof of the host key — that proof is the Noise handshake, with the guest pinning the expected host key from either the pairing link (`pk`) or the trust store entry for the requested `host_device_id`.
 
 ### 5.2 Pairing path (`pairing_token` present)
 
@@ -152,7 +156,7 @@ Rejections are sent as `HelloAck { accepted: false, reason: "<code>" }` over the
 4. Each side obtains a local approve/decline decision (the Windows app shows a modal that brings the window to the front; the CLI prompts on stdin unless `--yes`; the prompt times out after 120 s in the Windows app).
 5. Each side sends `SasConfirm { approved: <bool> }` and waits for the peer's `SasConfirm`. A non-`SasConfirm` reply or disconnect counts as decline.
 6. The session is admitted **only if both sides approved**. Otherwise both sides fail with `pairing_not_confirmed`, the token is **not** consumed, and no trust entries are written.
-7. On success the host marks the offer used and the pairing window closes; both sides upsert the peer into their local trust store with default permissions (`clipboard_sync=true`, `auto_apply=true`, `receive_files=true` — file transfer is not implemented yet and the permission is reserved). Guest trust entries record the host's static key and display name.
+7. On success the host marks the offer used and the pairing window closes; both sides upsert the peer into their local trust store with default permissions (`clipboard_sync=true`, `auto_apply=true`, `receive_files=true`). Guest trust entries record the host's static key and display name.
 
 The SAS comparison is what protects against a man-in-the-middle on first pairing. The pairing link already pins the host key, so an active attacker would need to have the guest connect to a different host key, which the pin check rejects. The reverse direction matters too: the host does not know the guest's key in advance, which is why **both** sides compare the SAS before trusting.
 
@@ -173,11 +177,16 @@ All messages are JSON objects with a `"type"` tag (`snake_case`).
 
 | `type` | Fields | Direction | Purpose |
 |---|---|---|---|
-| `hello` | `protocol`, `device_id`, `device_name`, `platform`, `pairing_token?` | guest → host | Admission request |
-| `hello_ack` | `protocol`, `device_id`, `device_name`, `platform`, `accepted`, `pairing_required`, `trusted`, `reason?` | host → guest | Admission result |
+| `hello` | `protocol`, `device_id`, `device_name`, `platform`, `pairing_token?`, `capabilities?` | guest → host | Admission request |
+| `hello_ack` | `protocol`, `device_id`, `device_name`, `platform`, `accepted`, `pairing_required`, `trusted`, `reason?`, `capabilities?` | host → guest | Admission result |
 | `sas_confirm` | `approved: bool` | both | SAS decision during pairing |
 | `clipboard_update` | `item: ClipboardItem` | both | A copied item to store (and optionally apply) |
 | `clipboard_ack` | `item_id`, `status`, `reason?` | both | Result of a `clipboard_update` |
+| `file_offer` | `transfer_id`, `name`, `size`, `blake3` | sender → receiver | Offer one file (`file_transfer_v1`, §14) |
+| `file_response` | `transfer_id`, `accepted`, `reason?` | receiver → sender | Accept or reject an offer |
+| `file_chunk` | `transfer_id`, `index`, `data` | sender → receiver | One ordered base64 chunk of file bytes |
+| `file_complete` | `transfer_id` | sender → receiver | All bytes have been sent |
+| `file_result` | `transfer_id`, `ok`, `saved_name?`, `reason?` | receiver → sender | Verified result of a transfer |
 | `ping` | `nonce: u64` | both | Liveness check |
 | `pong` | `nonce: u64` | both | Echoes `ping.nonce` |
 | `goodbye` | `reason?` | both | Graceful close; receiver closes the session |
@@ -199,6 +208,8 @@ All messages are JSON objects with a `"type"` tag (`snake_case`).
 `ClipboardAck.status` is one of `stored`, `duplicate`, `blocked_sensitive`, `rejected`. `reason` carries the blocking pattern names (e.g. `secret_assignment,api_token`) or a short rejection description.
 
 After admission, `hello`, `hello_ack`, and `sas_confirm` are unexpected and must not be acted on. `goodbye` closes the session gracefully; any transport/decryption error closes it immediately.
+
+File messages are only valid if the peer advertised `file_transfer_v1` in the handshake; a peer that did not advertise it must never receive them. See §14.
 
 **Item validation (mandatory before acting on any `clipboard_update`):**
 
@@ -257,7 +268,7 @@ Per trusted device, stored locally on each side:
 |---|---|---|
 | `clipboard_sync` | `true` | Exchange automatic clipboard items with this device (both directions from this device's point of view) |
 | `auto_apply` | `true` | Place items received from this device on the local clipboard automatically; when off they are only saved to history |
-| `receive_files` | `true` | Reserved for the future file-transfer engine; no file transfer exists in v1 |
+| `receive_files` | `true` | Accept files offered by this device (checked by the receiver on every `file_offer`, §14) |
 
 Permissions are local policy: they are never transmitted to the peer. Changing a permission takes effect for live sessions immediately on the receiving side (evaluated per incoming item) and for broadcasts on the sending side. Forgetting a device removes the trust entry, closes any live session with it, and requires a fresh pairing to reconnect.
 
@@ -286,7 +297,7 @@ All files are UTF-8 JSON in the platform data directory (Windows app: `%APPDATA%
 
 - `identity.json` — `version`, `private_key` (base64url), `public_key`, `name`, `platform`.
 - `trust.json` — `version`, `devices[]` with `device_id`, `name`, `platform`, `static_public_key`, `paired_at_ms`, `last_seen_at_ms`, `permissions`.
-- `history.json` — `version`, `max_entries`, `entries[]` with `item`, `source` (`local` or `remote { device_id, device_name }`), `received_at_ms`, `pinned`, `favorite`, `collection`.
+- `history.json` — `version`, `max_entries`, `entries[]` with `item`, `source` (`local` or `remote { device_id, device_name }`), `received_at_ms`, `pinned`, `favorite`, `collection`. Received files are **not** stored in history, the trust store or any log: they are written as ordinary files into the receive folder (CLI default `<data-dir>/received`, `host --save-dir <dir>` overrides it).
 - `settings.json` (Windows app) — `listen_port`, `sensitive_policy`, `retention_days` (`0` = keep forever), `sync_paused`, `auto_reconnect`, `known_addrs` (`device_id → IP:port` remembered from successful connections; never transmitted to peers), `lan_discovery` (default `true`), `discovery_port` (default `47824`; `0` disables discovery). `autostart` is not stored in `settings.json`: it mirrors the per-user Windows Run value `PastePigeon` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, written as `"<current exe>" --hidden`; `StatusDto.settings.autostart` is true only when that value matches the running executable. Launching the app with `--hidden` keeps the main window hidden in the tray.
 
 History metadata (pins, favourites, collections) is local-only and never transmitted. History is never synced as a whole; only individual items travel. Retention removes unpinned, non-favourite entries older than the configured age; capacity keeps the newest entries and protects pinned/favourite entries.
@@ -300,7 +311,9 @@ The Windows app additionally binds the listener and serialises pairing admission
 | Limit | Value |
 |---|---|
 | Maximum text item | 64 KiB UTF-8 |
-| Maximum plaintext message | 128 KiB |
+| Maximum file per transfer | 50 MiB (52,428,800 bytes); receivers may enforce a lower cap |
+| Raw bytes per file chunk | 44 KiB (base64 payload ~60 KiB, below the 65535-byte Noise transport limit) |
+| Maximum plaintext message | 128 KiB (outer framing cap; Noise's 65535-byte transport limit applies per message) |
 | Maximum handshake frame | 4 KiB |
 | Maximum transport frame on wire | 131136 bytes |
 | Maximum pairing-link length | 2048 characters |
@@ -318,7 +331,7 @@ Note that `MAX_MESSAGE_BYTES` applies to the JSON message as a whole, so a 64 Ki
 
 - The Noise prologue (`PastePigeon/1 pairwise channel`) and the `protocol` field (`pastepigeon/1`) are both version markers for protocol v1. A future version changes both and bumps the pairing URI `v` parameter if the link format changes.
 - Unknown message `type` values and unknown JSON fields must be ignored by forward-compatible parsers where practical; unknown pairing-link parameters are ignored.
-- File and image transfers are planned as an extension of the same encrypted channel and will be documented in a separate protocol document before implementation.
+- Extensions negotiate through the optional `capabilities` array on `hello` / `hello_ack` (§5.1) and must be ignorable: a peer that does not list a capability never receives its messages. `file_transfer_v1` (§14) is the first such extension; anything beyond it (images, resumable transfer, directories) will be documented before implementation.
 
 ---
 
@@ -337,6 +350,7 @@ Note that `MAX_MESSAGE_BYTES` applies to the JSON message as a whole, so a 64 Ki
 | Copies of secrets from the peer's history | Not solved in v1: all trusted clipboard items in history are stored as plain JSON on disk (see `SECURITY.md`) |
 | Spoofed LAN discovery announcement | Announcements are unauthenticated hints only: the device id must already be in the trust store, the datagram's source IP is used as the peer address, and the connection must pass the pinned-key Noise XX handshake. Spoofing can cause a failed connection attempt, never an unauthenticated session. Responders rate-limit replies per source IP. |
 | LAN information disclosure via discovery | Probes contain no identifiers or clipboard data. Announcements contain only the device id (a public-key fingerprint), the user-chosen display name and the TCP listen port, are sent only in response to a probe, and can be disabled (CLI hosts opt in with `--discover`; the Windows app has a `lan_discovery` setting). |
+| Malicious or compromised trusted peer sending files | File bytes only travel inside the Noise session and are never executed or opened. Names are sanitised to one path component, temporary files are created exclusively (`create_new`) inside the receiver's folder, size and BLAKE3 are verified before the file is renamed into place, and `receive_files` can be turned off per device. The file land on disk unencrypted; a trusted peer with the permission can fill the save folder one file (≤ 50 MiB) at a time. |
 
 Residual risks and known limitations are listed in [`SECURITY.md`](../../SECURITY.md).
 
@@ -360,3 +374,67 @@ Discovery helps already-paired devices find each other on the local network with
 - Any resulting connection is a normal trusted reconnect (`connect_trusted`, Noise XX with the pinned static key, `pairing_token: null`). Browsers rate-limit connection attempts per device (Windows app: at most one attempt per device per 20 s) and fall back to the remembered address in `settings.json` when no announcement arrives.
 - Privacy and availability: probes are anonymous; responders reveal their device id, display name and listen port to anyone on the same broadcast domain who probes. `lan_discovery` can be turned off in the Windows app; a CLI host answers probes only with `--discover`. Broadcast is limited to the local broadcast domain and may be blocked by network policy; discovery is an optimisation, not a requirement for manual connects.
 - Encoding rules follow the rest of protocol v1: the literal prefix and JSON schema are versioned independently (`v`, `protocol`) so a future discovery version can coexist or replace this one.
+
+---
+
+## 14. File transfer extension (v1, `file_transfer_v1`)
+
+File transfer is an opt-in extension of the same encrypted session. It is advertised by listing the token `file_transfer_v1` in `capabilities` of `hello` and `hello_ack` (§5.1). A sender must not emit any file message to a peer that did not advertise the token; peers that predate the extension simply never see these messages. Both sides must have completed pairing/trusted admission exactly as for clipboard sync.
+
+### 14.1 Messages
+
+| Type | Fields | Direction | Meaning |
+|---|---|---|---|
+| `file_offer` | `transfer_id`, `name`, `size`, `blake3` | sender → receiver | Offer one regular file |
+| `file_response` | `transfer_id`, `accepted`, `reason?` | receiver → sender | Accept or decline the offer |
+| `file_chunk` | `transfer_id`, `index`, `data` | sender → receiver | One ordered chunk of file bytes |
+| `file_complete` | `transfer_id` | sender → receiver | Every byte of the file has been sent |
+| `file_result` | `transfer_id`, `ok`, `saved_name?`, `reason?` | receiver → sender | Verified final outcome (also used to abort mid-transfer) |
+
+- `transfer_id`: 32 lowercase hex characters (16 random bytes chosen by the sender). It scopes every message of one transfer.
+- `name`: the sender's suggested base file name after applying the same sanitiser the receiver will apply (§14.3). Maximum 128 Unicode scalar values.
+- `size`: exact file length in bytes, `0 … 52,428,800` (50 MiB). A zero-byte file is valid and is sent with **zero** chunks.
+- `blake3`: 64 lowercase hex characters, BLAKE3 digest of the complete file, computed by the sender before the offer.
+- `data`: standard base64 (with padding) of 1 … 44,608 raw bytes (`FILE_CHUNK_BYTES = 44 KiB`). 44 KiB expands to ~60 KiB of base64, which with the JSON envelope stays below Noise's 65,535-byte transport-message limit; larger chunks fail encryption (`Input` error in `snow`).
+- `index`: zero-based chunk counter, consecutive without gaps or repeats.
+- `reason`: human-readable, single-line English text for localised display; never contains file contents.
+
+Example messages:
+
+```json
+{"type":"file_offer","transfer_id":"<32 hex>","name":"report.pdf","size":1048576,"blake3":"<64 hex>"}
+{"type":"file_response","transfer_id":"<32 hex>","accepted":true,"reason":null}
+{"type":"file_chunk","transfer_id":"<32 hex>","index":0,"data":"<base64 of up to 44 KiB>"}
+{"type":"file_complete","transfer_id":"<32 hex>"}
+{"type":"file_result","transfer_id":"<32 hex>","ok":true,"saved_name":"report.pdf","reason":null}
+```
+
+### 14.2 Sender rules
+
+1. Only regular files can be sent. Directories, device files and anything larger than 50 MiB are refused locally before any message is sent.
+2. The sender hashes the file up front to fill `blake3`, then sends `file_offer` and waits for `file_response` carrying the same `transfer_id`.
+3. `accepted: false` ends the transfer; the sender reports the receiver's `reason` and sends nothing more.
+4. After `accepted: true` the sender sends `file_chunk` messages with `index = 0, 1, 2, …` covering the whole file in order (none for a zero-byte file), followed by `file_complete`. Chunks are not acknowledged individually.
+5. The sender then waits for `file_result` with the same `transfer_id`. `ok: true` carries the final `saved_name` chosen by the receiver (which may differ from the offered `name` because of collision renaming); `ok: false` carries a `reason` and leaves no file on the receiver.
+6. A sender only keeps one transfer in flight per session. If the session closes mid-transfer, the transfer fails and the sender may retry later from scratch.
+7. `ping` / `pong` may be interleaved while waiting for `file_response` or `file_result` and must be answered normally.
+
+### 14.3 Receiver rules
+
+1. On `file_offer` the receiver checks, in order, before creating any file: `transfer_id` shape, local permission (`receive_files` for that device), that no other incoming transfer is active, `blake3` shape, `size ≤` its own cap (never above 50 MiB), that the save folder can be created, and that a fresh temporary file `.pastepigeon-<transfer_id>.part` can be created exclusively inside the save folder. Any failure yields `file_response { accepted: false, reason }` and leaves no state or temporary file behind.
+2. Incoming offers are accepted or rejected according to local policy. The reference CLI accepts automatically when `receive_files` is enabled; an interactive client (such as the Windows app) may also require an explicit user decision, which is still expressed as a `file_response`.
+3. The offered `name` is never trusted. The receiver keeps only the segment after the last `/` or `\`, removes control characters, replaces `< > : " | ? *` with `_`, trims leading/trailing whitespace and trailing dots/spaces, falls back to `file` when empty or made only of dots/spaces, prefixes Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive, before the first dot) with `_`, and truncates to 128 characters. The resulting single path component is always resolved inside the save folder.
+4. Each `file_chunk` must carry the active `transfer_id`, the exact next `index`, valid standard base64, 1 … 44,608 decoded bytes, and must not push the total beyond the offered `size`. Bytes are appended to the temporary file and folded into a running BLAKE3 hasher.
+5. Any protocol violation on a chunk (unknown transfer, wrong index, bad base64, bad length, too many bytes, write failure) aborts the transfer: the temporary file is deleted immediately and `file_result { ok: false, reason }` is sent.
+6. On `file_complete` the receiver checks that the bytes received equal `size` and that the computed BLAKE3 digest equals `blake3`. If either check fails, or the transfer id is unknown, the temporary file is deleted and `file_result { ok: false, reason }` is returned.
+7. After verification the temporary file is renamed inside the save folder to the sanitised name. If that name already exists, ` (1)`, ` (2)`, … is inserted before the extension (after 999 collisions a short random hex suffix is used). The receiver replies `file_result { ok: true, saved_name, reason: null }`.
+8. The receiver accepts at most one incoming transfer at a time. If the peer disconnects or sends `goodbye` mid-transfer, the active transfer is cancelled and its temporary file deleted. `file_offer`, `file_chunk` and `file_complete` from a peer that has not advertised `file_transfer_v1` are ignored or rejected.
+9. Received files are ordinary files in the save folder. They are never executed, opened, added to clipboard history or written to logs; `reason` strings never contain file bytes.
+
+### 14.4 Limits and non-goals
+
+- One direction at a time per offer; no parallel chunks, no resumption after a disconnect, no directories, no symlinks, no metadata (timestamps, permissions), no compression and no inline previews.
+- The protocol carries no anti-virus/mark-of-the-web metadata; receivers rely on the OS to warn before opening files from trusted-but-unknown sources.
+- Transfer progress, if surfaced by a client, is local state only and is not persisted as protocol state.
+- Saving files unencrypted on the receiver's disk is intentional (the user asked for the file); full-disk encryption is recommended, as with history (§12).
+- Future extensions (resumable transfer, multiple concurrent offers, images as clipboard items) require new capability tokens and a protocol revision; they must not change the meaning of `file_transfer_v1` messages.
