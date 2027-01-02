@@ -1,6 +1,6 @@
 [package]
 name = "pastepigeon"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 description = "PastePigeon desktop app for Windows"
 authors = ["Twinion16 and PastePigeon contributors"]
 license = "MIT"
