@@ -133,7 +133,7 @@ jobs:
             |---|---|
             | `PastePigeon-Windows-x64-setup.exe` | Windows 10/11 installer (per-user, includes the tray app; WebView2 runtime required, built into Windows 11) |
             | `PastePigeon-Windows-x64-portable.exe` | The desktop app as a single portable executable (no installer) |
-            | `pigeon-cli-Windows-x64.exe` | Headless `pigeon` node for Windows (`host`, `join`, `send`, `discover`, `info`, `devices`, `history`) |
+            | `pigeon-cli-Windows-x64.exe` | Headless `pigeon` node for Windows (`host`, `join`, `send`, `send-file`, `discover`, `info`, `devices`, `history`) |
             | `pigeon-cli-linux-x64` | Headless `pigeon` node for Linux |
             | `SHA256SUMS.txt` | SHA-256 checksums for the files above |
 
@@ -145,6 +145,7 @@ jobs:
             - Windows tray app: real Windows clipboard capture, searchable history (pins, favourites, collections, retention), per-device permissions, quick send, pause sync, auto-reconnect to remembered trusted devices and automatic LAN discovery of trusted devices.
             - "Start with Windows" toggle in Settings: writes the per-user Run entry (`"<exe>" --hidden`) so PastePigeon starts hidden in the tray at sign-in; no administrator rights needed.
             - LAN discovery (UDP broadcast probe/announce on port 47824, opt-out in Settings): announcements are unauthenticated hints only — they carry the device id, display name and listen port, never clipboard data. Connections always use the pinned-key Noise XX handshake, so a spoofed announcement cannot create an unauthenticated session.
+            - End-to-end encrypted file transfer (`file_transfer_v1`): send a file (up to 50 MiB) from a connected device's card in the app or with `pigeon send-file`; the receiver saves it into its `received` folder (Settings → Open received folder) only after the size and BLAKE3 checksum match and the filename is sanitised. Receiving is gated by the per-device "File transfer" permission; files are never added to clipboard history or logs. Not resumable, no directories, one file at a time.
             - Sensitive-content blocking by default (heuristics for passwords, OTPs, API tokens, private keys, payment cards), manual Quick send still allowed.
             - Headless `pigeon` CLI for real protocol testing and scripting, including `pigeon discover` and `pigeon send --discover` (hosts answer probes only with `host --discover`).
             - Android: local-history scaffold only — **no sync transport yet**. iOS/macOS: not started.
@@ -152,8 +153,8 @@ jobs:
             ## Known limitations
 
             - LAN/VPN only; LAN discovery is a broadcast hint on the local subnet (no mDNS or cross-subnet discovery); no NAT traversal, relay or offline delivery.
-            - Text only; images and files are not supported yet.
-            - Identity, trust store and history are plain JSON in `%APPDATA%\com.pastepigeon.desktop` (protected by your Windows account, not app-level encryption). Use full-disk encryption.
+            - Clipboard sync is text only (no images yet). File transfer is single-file, one transfer at a time per direction, capped at 50 MiB, without resume, and received files are stored unencrypted on disk.
+            - Identity, trust store, history and received files live under `%APPDATA%\com.pastepigeon.desktop` (protected by your Windows account, not app-level encryption). Use full-disk encryption.
             - Sensitive-content detection is a best-effort heuristic, not a guarantee.
             - Unsigned binaries: Windows SmartScreen may warn you.
             - Protocol spec, architecture and roadmap: <https://github.com/Twinion16/pastepigeon#readme>

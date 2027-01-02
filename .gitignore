@@ -25,6 +25,10 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 
+# Python
+__pycache__/
+*.pyc
+
 # Editors / OS
 .idea/
 .vscode/
