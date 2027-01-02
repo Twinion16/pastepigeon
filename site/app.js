@@ -23,8 +23,8 @@
       const release = Array.isArray(releases) ? releases.find((r) => !r.draft) : null;
       if (!release) throw new Error("no release");
       const assets = Array.isArray(release.assets) ? release.assets : [];
-      const portableAsset = pickAsset(assets, /PastePigeon_.*_x64_portable\.exe$/i);
-      const setupAsset = pickAsset(assets, /PastePigeon_.*_x64-setup\.exe$/i);
+      const portableAsset = pickAsset(assets, /^PastePigeon-.*-portable\.exe$/i);
+      const setupAsset = pickAsset(assets, /^PastePigeon-.*-setup\.exe$/i);
       const url = (portableAsset || setupAsset || {}).browser_download_url || release.html_url || releasePage;
       if (primary) primary.href = url;
       if (portable && portableAsset) portable.href = portableAsset.browser_download_url;
