@@ -200,8 +200,9 @@ export function App({ client }: { client: PigeonClient }) {
       <main className="content">{screen}</main>
       <footer className="footer">
         <p>
-          End-to-end encrypted on your local network. The page must stay open to
-          stay connected; nothing syncs in the background.
+          End-to-end encrypted over your Wi-Fi, VPN or tunnel — no relay server.
+          The page must stay open to stay connected; nothing syncs in the
+          background.
         </p>
       </footer>
     </div>
@@ -229,7 +230,8 @@ function WelcomeScreen({ snapshot, client }: { snapshot: PigeonSnapshot; client:
           <li>Point your phone camera at the QR code.</li>
         </ol>
         <Note>
-          Both devices must be on the same Wi-Fi. The connection is end-to-end
+          Your phone must be able to reach the PC — on the same Wi-Fi, a shared
+          VPN/overlay, or a tunnel address. The connection is end-to-end
           encrypted; the PC shows a 6-digit code you compare before trusting.
           Keep this page open while you use it — nothing syncs in the background,
           and the PC remembers this browser as a trusted device until you forget
@@ -313,7 +315,7 @@ function ConnectingScreen({ snapshot, client }: { snapshot: PigeonSnapshot; clie
     <section className="card card-center">
       <SpinnerIcon className="spinner-lg" />
       <h2>Connecting to {target}…</h2>
-      <Note>Make sure the PC is awake and both devices are on the same Wi-Fi.</Note>
+      <Note>Make sure the PC is awake and reachable over Wi-Fi, VPN or tunnel.</Note>
       <MainButton tone="ghost" onClick={() => client.cancelToWelcome()}>
         Cancel
       </MainButton>

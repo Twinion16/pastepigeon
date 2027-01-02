@@ -1,5 +1,5 @@
 use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -7,7 +7,7 @@ use rand::RngCore;
 
 use crate::crypto::{initiator_handshake, responder_handshake};
 use crate::identity::{device_id_from_public, sanitize_name, Identity, Platform};
-use crate::pairing::PairingUri;
+use crate::pairing::{normalize_host_port, resolve_host_port, PairingUri};
 use crate::protocol::{WireMessage, PROTOCOL_VERSION};
 use crate::session::Session;
 use crate::transfer::{supported_capabilities, FILE_TRANSFER_CAPABILITY};
@@ -16,6 +16,33 @@ use crate::{Error, Result};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Overall budget for dialing every address a hostname resolves to.
+const CONNECT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Resolve `host:port` (IP literal or DNS hostname) and connect, trying each
+/// resolved address in order within an overall time budget.
+fn connect_tcp(host: &str) -> Result<TcpStream> {
+    let addrs = resolve_host_port(host)?;
+    let deadline = Instant::now() + CONNECT_BUDGET;
+    let mut last_error = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let attempt = remaining.min(CONNECT_TIMEOUT);
+        match TcpStream::connect_timeout(&addr, attempt) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(Error::Io(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connection timed out before any address could be tried",
+        )
+    })))
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -59,7 +86,8 @@ impl ActiveSession {
 /// Time-limited, single-use pairing window opened on the host.
 #[derive(Debug, Clone)]
 pub struct PairingOffer {
-    pub host: SocketAddr,
+    /// Normalized `host:port` the joining device should connect to.
+    pub host: String,
     /// base64url 16-byte one-time token.
     pub token: String,
     pub name: String,
@@ -72,6 +100,18 @@ pub struct PairingOffer {
 
 impl PairingOffer {
     pub fn new(identity: &Identity, host: SocketAddr, ttl_ms: u64, now_ms: u64) -> Result<Self> {
+        Self::build(identity, host.to_string(), ttl_ms, now_ms)
+    }
+
+    /// Like [`PairingOffer::new`], but advertises an explicit `host:port` —
+    /// typically a LAN IP, a VPN/Tailscale address or a DDNS hostname that the
+    /// joining device can reach even when it is not on the host's local network.
+    pub fn with_host(identity: &Identity, host: &str, ttl_ms: u64, now_ms: u64) -> Result<Self> {
+        let host = normalize_host_port(host)?;
+        Self::build(identity, host, ttl_ms, now_ms)
+    }
+
+    fn build(identity: &Identity, host: String, ttl_ms: u64, now_ms: u64) -> Result<Self> {
         let mut token = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut token);
         Ok(Self {
@@ -87,7 +127,7 @@ impl PairingOffer {
 
     pub fn uri(&self) -> Result<PairingUri> {
         Ok(PairingUri {
-            host: self.host,
+            host: self.host.clone(),
             token: self.token.clone(),
             name: self.name.clone(),
             public_key: self.public_key.clone(),
@@ -298,7 +338,7 @@ pub fn connect_to_host(
     prompt: &mut dyn FnMut(&AuthPrompt) -> bool,
 ) -> Result<ActiveSession> {
     let expected = uri.public_bytes()?;
-    let mut stream = TcpStream::connect_timeout(&uri.host, CONNECT_TIMEOUT)?;
+    let mut stream = connect_tcp(&uri.host)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
@@ -424,8 +464,39 @@ pub fn connect_trusted(
     let Some(host) = trust.find_by_id(host_device_id).cloned() else {
         return Err(Error::Rejected("host is not in local trust store".into()));
     };
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    connect_trusted_stream(stream, &host, identity, now_ms)
+}
+
+/// Reconnect to a previously paired host addressed by a `host:port` string
+/// (IP literal or DNS hostname). The trust-store lookup happens before any
+/// network activity, so unknown devices never trigger DNS queries or dials.
+pub fn connect_trusted_host(
+    host_addr: &str,
+    host_device_id: &str,
+    identity: &Identity,
+    trust: &TrustStore,
+    now_ms: u64,
+) -> Result<ActiveSession> {
+    let Some(host) = trust.find_by_id(host_device_id).cloned() else {
+        return Err(Error::Rejected("host is not in local trust store".into()));
+    };
+    if normalize_host_port(host_addr).is_err() {
+        return Err(Error::InvalidAddress(format!(
+            "{host_addr:?} is not a valid host:port address"
+        )));
+    }
+    let stream = connect_tcp(host_addr)?;
+    connect_trusted_stream(stream, &host, identity, now_ms)
+}
+
+fn connect_trusted_stream(
+    mut stream: TcpStream,
+    host: &TrustedDevice,
+    identity: &Identity,
+    now_ms: u64,
+) -> Result<ActiveSession> {
     let expected = host.public_bytes()?;
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
@@ -471,7 +542,7 @@ pub fn connect_trusted(
     session.set_read_timeout(None)?;
     Ok(ActiveSession {
         session,
-        peer: host,
+        peer: host.clone(),
         newly_paired: false,
         sas,
         peer_capabilities,
@@ -819,6 +890,100 @@ mod tests {
         guest.session.send(&WireMessage::Ping { nonce: 1 }).unwrap();
         guest.session.send(&WireMessage::Ping { nonce: 2 }).unwrap();
         host_thread.join().unwrap();
+    }
+
+    #[test]
+    fn hostname_pairing_and_trusted_reconnect() {
+        let host_id = identity("PC", Platform::Windows);
+        let guest_id = identity("Phone", Platform::Android);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let advertised = format!("LocalHost:{port}");
+
+        let offer = PairingOffer::with_host(&host_id, &advertised, 60_000, 1_000).unwrap();
+        assert_eq!(offer.host, format!("localhost:{port}"));
+        let uri = offer.uri().unwrap();
+        let uri_text = uri.to_uri();
+        assert!(PairingOffer::with_host(&host_id, "not-an-address", 60_000, 1_000).is_err());
+
+        let host_id_for_pair = host_id.clone();
+        let pair_thread = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut trust = TrustStore::default();
+            let mut offer = offer;
+            let _active = accept_connection(
+                stream,
+                &host_id_for_pair,
+                &mut trust,
+                Some(&mut offer),
+                2_000,
+                &mut approve_all,
+            )
+            .unwrap();
+            (trust, listener)
+        });
+        let mut guest_trust = TrustStore::default();
+        let parsed = PairingUri::parse(&uri_text).unwrap();
+        assert_eq!(parsed.host, format!("localhost:{port}"));
+        let guest = connect_to_host(
+            &parsed,
+            &guest_id,
+            &mut guest_trust,
+            2_000,
+            &mut approve_all,
+        )
+        .unwrap();
+        drop(guest);
+        let (host_trust, listener) = pair_thread.join().unwrap();
+
+        let host_id_for_reconnect = host_id.clone();
+        let host_trust_for_reconnect = host_trust.clone();
+        let reconnect_thread = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut trust = host_trust_for_reconnect;
+            let active = accept_connection(
+                stream,
+                &host_id_for_reconnect,
+                &mut trust,
+                None,
+                3_000,
+                &mut |_: &AuthPrompt| panic!("trusted reconnect must not prompt"),
+            )
+            .unwrap();
+            assert!(!active.newly_paired);
+            (active, trust)
+        });
+        let host_addr = format!("LOCALHOST.:{port}");
+        let guest2 = connect_trusted_host(
+            &host_addr,
+            &host_id.device_id(),
+            &guest_id,
+            &guest_trust,
+            3_000,
+        )
+        .unwrap();
+        assert_eq!(guest2.peer.device_id, host_id.device_id());
+        let (host2, _trust) = reconnect_thread.join().unwrap();
+        assert_eq!(host2.peer.device_id, guest_id.device_id());
+
+        // Unknown devices are rejected before any address validation or dial.
+        let unknown = connect_trusted_host(
+            "not a host",
+            "missing-device-id",
+            &guest_id,
+            &guest_trust,
+            3_000,
+        );
+        assert!(matches!(unknown, Err(Error::Rejected(_))));
+        // Known devices still require a valid host:port.
+        let invalid = connect_trusted_host(
+            "not a host",
+            &host_id.device_id(),
+            &guest_id,
+            &guest_trust,
+            3_000,
+        );
+        assert!(matches!(invalid, Err(Error::InvalidAddress(_))));
     }
 
     #[test]

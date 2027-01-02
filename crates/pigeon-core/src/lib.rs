@@ -28,8 +28,8 @@ pub mod transfer;
 pub mod trust;
 
 pub use connection::{
-    accept_connection, connect_to_host, connect_trusted, now_ms, ActiveSession, AuthPrompt,
-    PairingOffer,
+    accept_connection, connect_to_host, connect_trusted, connect_trusted_host, now_ms,
+    ActiveSession, AuthPrompt, PairingOffer,
 };
 pub use crypto::derive_sas;
 pub use discovery::{
@@ -40,7 +40,7 @@ pub use error::{Error, Result};
 pub use history::{EntrySource, History, HistoryEntry, HistoryFilter, SourceFilter};
 pub use identity::{Identity, Platform};
 pub use model::{classify, ClipboardItem, ContentKind, MAX_TEXT_BYTES};
-pub use pairing::PairingUri;
+pub use pairing::{normalize_host, normalize_host_port, resolve_host_port, PairingUri};
 pub use protocol::{AckStatus, WireMessage, PROTOCOL_VERSION};
 pub use sensitive::{assess_sensitivity, SensitivityReport};
 pub use session::Session;

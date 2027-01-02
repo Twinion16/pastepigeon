@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 use pigeon_core::discovery::{AnnouncementInfo, DiscoveryBrowser, DiscoveryResponder};
 use pigeon_core::protocol::{AckStatus, WireMessage};
 use pigeon_core::transfer::{FileOffer, FileReceiver, OutgoingFile};
-use pigeon_core::{accept_connection, connect_trusted, now_ms};
+use pigeon_core::{accept_connection, connect_trusted_host, now_ms};
 use pigeon_core::{ActiveSession, AuthPrompt, CaptureOutcome, RemoteOutcome, Session, TrustStore};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::dto::{PairingRequestEvent, ToastEvent, TransferProgressEvent};
+use crate::dto::{NetworkCandidateDto, PairingRequestEvent, ToastEvent, TransferProgressEvent};
 use crate::rate_limit::RateLimiter;
 use crate::state::{AppState, LockExt, SessionCmd, SessionHandle};
 
@@ -210,6 +210,178 @@ pub fn advertised_addr(port: u16) -> SocketAddr {
         .into_iter()
         .next()
         .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
+fn is_cgnat(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0xc0) == 64
+}
+
+/// Coarse interface kind for the far-from-home candidate picker.
+///
+/// VPN/overlay adapters (Tailscale, WireGuard, ZeroTier, OpenVPN, …) and
+/// carrier-grade-NAT addresses (100.64.0.0/10, the range Tailscale uses) are
+/// detected first because they give the other device a route from outside the
+/// local Wi-Fi.
+fn classify_interface(name: &str, ip: Ipv4Addr) -> &'static str {
+    let normalized = name.trim().to_ascii_lowercase();
+    const VPN: &[&str] = &[
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "openvpn",
+        "wintun",
+        "tap-",
+        "tun",
+        "vpn",
+        "hamachi",
+        "radmin",
+        "teredo",
+        "isatap",
+        "nordlynx",
+        "mullvad",
+        "proton",
+        "anyconnect",
+        "globalprotect",
+        "fortinet",
+        "fortissl",
+        "softether",
+        "ppp",
+    ];
+    if VPN.iter().any(|marker| normalized.contains(marker))
+        || normalized.starts_with("wg")
+        || is_cgnat(ip)
+    {
+        return "vpn";
+    }
+    const VIRTUAL: &[&str] = &[
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "virtualbox",
+        "vmware",
+        "docker",
+        "loopback",
+        "bluetooth",
+        "npcap",
+        "virtual",
+        "pseudo",
+    ];
+    if VIRTUAL.iter().any(|marker| normalized.contains(marker)) {
+        return "virtual";
+    }
+    const WIRELESS: &[&str] = &["wi-fi", "wifi", "wlan", "wireless", "无线"];
+    if WIRELESS.iter().any(|marker| normalized.contains(marker)) || normalized.starts_with("wl") {
+        return "wifi";
+    }
+    const WIRED: &[&str] = &["ethernet", "本地连接", "以太网"];
+    if WIRED.iter().any(|marker| normalized.contains(marker))
+        || normalized.starts_with("eth")
+        || normalized.starts_with("en")
+    {
+        return "wired";
+    }
+    "other"
+}
+
+fn candidate_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "vpn" => 0,
+        "wifi" => 1,
+        "wired" => 2,
+        "other" => 3,
+        "virtual" => 4,
+        _ => 5,
+    }
+}
+
+struct RankedCandidate<'a> {
+    kind: &'static str,
+    name: &'a str,
+    ip: Ipv4Addr,
+    score: (u8, u8, u8, [u8; 4], String),
+}
+
+/// Build the far-from-home candidate list from raw interfaces. Unlike
+/// `rank_lan_ips`, VPN/overlay adapters come first because the joining device
+/// is not assumed to be on the same Wi-Fi.
+fn build_network_candidates(
+    interfaces: &[LanInterface],
+    route_ip: Option<Ipv4Addr>,
+    listen_port: u16,
+    web_port: Option<u16>,
+) -> Vec<NetworkCandidateDto> {
+    let mut ranked: Vec<RankedCandidate> = interfaces
+        .iter()
+        .filter(|iface| usable_lan_ipv4(iface.ip))
+        .map(|iface| {
+            let kind = classify_interface(&iface.name, iface.ip);
+            let score = (
+                candidate_kind_rank(kind),
+                ip_class_penalty(iface.ip),
+                u8::from(route_ip != Some(iface.ip)),
+                iface.ip.octets(),
+                iface.name.trim().to_ascii_lowercase(),
+            );
+            RankedCandidate {
+                kind,
+                name: iface.name.as_str(),
+                ip: iface.ip,
+                score,
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.score.cmp(&b.score));
+
+    let mut out: Vec<NetworkCandidateDto> = Vec::new();
+    let mut seen: HashSet<Ipv4Addr> = HashSet::new();
+    for candidate in ranked {
+        if !seen.insert(candidate.ip) {
+            continue;
+        }
+        out.push(NetworkCandidateDto {
+            name: candidate.name.to_string(),
+            kind: candidate.kind.to_string(),
+            ip: candidate.ip.to_string(),
+            pair_addr: format!("{}:{listen_port}", candidate.ip),
+            web_url: web_port.map(|port| format!("http://{}:{port}", candidate.ip)),
+            recommended: candidate.kind == "vpn",
+        });
+    }
+    if out.is_empty() {
+        let loopback = Ipv4Addr::LOCALHOST;
+        out.push(NetworkCandidateDto {
+            name: "Loopback".to_string(),
+            kind: "loopback".to_string(),
+            ip: loopback.to_string(),
+            pair_addr: format!("{loopback}:{listen_port}"),
+            web_url: web_port.map(|port| format!("http://{loopback}:{port}")),
+            recommended: false,
+        });
+    }
+    out
+}
+
+/// Every address the user can advertise when pairing across networks: VPN /
+/// overlay adapters first, then Wi-Fi, wired, other and virtual adapters, with
+/// loopback only as a last resort. `web_port` is `Some(port)` only while the
+/// phone web server is actually running.
+pub fn network_candidates(listen_port: u16, web_port: Option<u16>) -> Vec<NetworkCandidateDto> {
+    let mut interfaces = Vec::new();
+    if let Ok(list) = if_addrs::get_if_addrs() {
+        for iface in list {
+            if !iface.is_oper_up() || iface.is_p2p {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                interfaces.push(LanInterface {
+                    name: iface.name,
+                    ip: v4.ip,
+                });
+            }
+        }
+    }
+    build_network_candidates(&interfaces, route_local_ipv4(), listen_port, web_port)
 }
 
 /// Import clipboard text that was already present when the app launched into
@@ -1347,17 +1519,18 @@ pub fn broadcast_item(app: &AppHandle, item: &pigeon_core::ClipboardItem) -> usi
     queued
 }
 
-/// Remember the address that worked for a trusted device so the reconnect
-/// loop can redial it later.
-fn remember_peer_addr(app: &AppHandle, device_id: &str, addr: SocketAddr) {
+/// Remember the address (IP or hostname, with port) that worked for a trusted
+/// device so the reconnect loop can redial it later.
+fn remember_peer_addr(app: &AppHandle, device_id: &str, addr: &str) {
     let state = app.state::<AppState>();
     let changed = {
         let mut settings = state.settings.lock_ok();
-        let value = addr.to_string();
-        if settings.known_addrs.get(device_id) == Some(&value) {
+        if settings.known_addrs.get(device_id).map(String::as_str) == Some(addr) {
             false
         } else {
-            settings.known_addrs.insert(device_id.to_string(), value);
+            settings
+                .known_addrs
+                .insert(device_id.to_string(), addr.to_string());
             true
         }
     };
@@ -1368,16 +1541,18 @@ fn remember_peer_addr(app: &AppHandle, device_id: &str, addr: SocketAddr) {
     }
 }
 
-/// Connect to a trusted device's host in the background.
-pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: SocketAddr) {
+/// Connect to a trusted device's host in the background. `addr` is a
+/// validated `host:port` string — an IP literal, a VPN/Tailscale address or a
+/// DNS hostname.
+pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: String) {
     let state = app.state::<AppState>();
     let identity = state.identity.lock_ok().clone();
     let trust: TrustStore = state.trust.lock_ok().clone();
 
-    thread::spawn(
-        move || match connect_trusted(addr, &device_id, &identity, &trust, now_ms()) {
+    thread::spawn(move || {
+        match connect_trusted_host(&addr, &device_id, &identity, &trust, now_ms()) {
             Ok(active) => {
-                remember_peer_addr(&app, &device_id, addr);
+                remember_peer_addr(&app, &device_id, &addr);
                 let name = active.peer.name.clone();
                 spawn_session(&app, active);
                 emit_toast(
@@ -1389,8 +1564,8 @@ pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: SocketAddr
             Err(error) => {
                 emit_toast(&app, "error", &format!("Could not connect: {error}"));
             }
-        },
-    );
+        }
+    });
 }
 
 /// Answer LAN discovery probes while discovery is enabled and the TCP
@@ -1438,12 +1613,13 @@ pub fn spawn_discovery_responder(app: AppHandle) {
 /// Dial a trusted device in the background on behalf of the auto-reconnect /
 /// discovery loop. Failures are expected (the peer may be offline) and never
 /// produce toasts or logs.
-fn auto_connect(app: AppHandle, device_id: String, addr: SocketAddr) {
+fn auto_connect(app: AppHandle, device_id: String, addr: String) {
     let state = app.state::<AppState>();
     let identity = state.identity.lock_ok().clone();
     let trust = state.trust.lock_ok().clone();
     thread::spawn(move || {
-        let Ok(active) = connect_trusted(addr, &device_id, &identity, &trust, now_ms()) else {
+        let Ok(active) = connect_trusted_host(&addr, &device_id, &identity, &trust, now_ms())
+        else {
             return;
         };
         let state = app.state::<AppState>();
@@ -1456,7 +1632,7 @@ fn auto_connect(app: AppHandle, device_id: String, addr: SocketAddr) {
             session.shutdown();
             return;
         }
-        remember_peer_addr(&app, &device_id, addr);
+        remember_peer_addr(&app, &device_id, &addr);
         let name = active.peer.name.clone();
         spawn_session(&app, active);
         emit_toast(&app, "success", &format!("Reconnected to {name}."));
@@ -1465,9 +1641,11 @@ fn auto_connect(app: AppHandle, device_id: String, addr: SocketAddr) {
 
 /// Quietly reconnect to offline trusted devices. Candidate addresses come
 /// from LAN discovery answers (when enabled) and from addresses remembered
-/// after earlier successful connections. Both are only hints: `connect_trusted`
-/// always authenticates the peer against the pinned static key in the trust
-/// store, and discovery answers are filtered to trusted device ids.
+/// after earlier successful connections — including VPN addresses or DNS
+/// hostnames used for far-from-home pairing. Both are only hints:
+/// `connect_trusted_host` always authenticates the peer against the pinned
+/// static key in the trust store, and discovery answers are filtered to
+/// trusted device ids.
 pub fn spawn_reconnect_loop(app: AppHandle) {
     thread::spawn(move || {
         // Let startup finish before dialling.
@@ -1488,7 +1666,7 @@ pub fn spawn_reconnect_loop(app: AppHandle) {
 
             // Probe the LAN for trusted devices. The browser socket is bound
             // lazily and rebound if the configured UDP port changes.
-            let mut discovered: HashMap<String, SocketAddr> = HashMap::new();
+            let mut discovered: HashMap<String, String> = HashMap::new();
             if auto_reconnect && lan_discovery && discovery_port != 0 {
                 if browser.as_ref().map(DiscoveryBrowser::discovery_port) != Some(discovery_port) {
                     browser = DiscoveryBrowser::bind(discovery_port).ok();
@@ -1500,7 +1678,9 @@ pub fn spawn_reconnect_loop(app: AppHandle) {
                     loop {
                         let trust = state.trust.lock_ok().clone();
                         for peer in browser.drain_trusted(&self_id, &trust) {
-                            discovered.entry(peer.device_id).or_insert(peer.addr);
+                            discovered
+                                .entry(peer.device_id)
+                                .or_insert_with(|| peer.addr.to_string());
                         }
                         if Instant::now() >= deadline {
                             break;
@@ -1520,11 +1700,13 @@ pub fn spawn_reconnect_loop(app: AppHandle) {
                     if online.contains(&device.device_id) {
                         continue;
                     }
-                    let addr = discovered.get(&device.device_id).copied().or_else(|| {
-                        known
-                            .get(&device.device_id)
-                            .and_then(|text| text.parse::<SocketAddr>().ok())
-                    });
+                    // Discovery answers win over remembered addresses: the LAN
+                    // address is current, a remembered hostname/VPN address is
+                    // the fallback for devices that are away from home.
+                    let addr = discovered
+                        .get(&device.device_id)
+                        .cloned()
+                        .or_else(|| known.get(&device.device_id).cloned());
                     let Some(addr) = addr else {
                         continue;
                     };
@@ -1631,5 +1813,155 @@ mod tests {
         let addrs = lan_addrs(47825);
         assert!(!addrs.is_empty());
         assert!(addrs.iter().all(|addr| addr.port() == 47825));
+    }
+
+    #[test]
+    fn classifies_vpn_wifi_wired_virtual_and_cgnat_adapters() {
+        assert_eq!(
+            classify_interface("Tailscale", "100.64.0.1".parse().unwrap()),
+            "vpn"
+        );
+        assert_eq!(
+            classify_interface("wg0", "10.8.0.2".parse().unwrap()),
+            "vpn"
+        );
+        assert_eq!(
+            classify_interface("ZeroTier One [abc]", "10.147.20.1".parse().unwrap()),
+            "vpn"
+        );
+        // Tailscale's CGNAT range is recognised even on an oddly named adapter.
+        assert_eq!(
+            classify_interface("Ethernet 9", "100.101.102.103".parse().unwrap()),
+            "vpn"
+        );
+        assert_eq!(
+            classify_interface("OpenVPN TAP-Windows6", "10.8.0.6".parse().unwrap()),
+            "vpn"
+        );
+        assert_eq!(
+            classify_interface("NordLynx", "10.5.0.2".parse().unwrap()),
+            "vpn"
+        );
+
+        assert_eq!(
+            classify_interface("Wi-Fi", "192.168.1.42".parse().unwrap()),
+            "wifi"
+        );
+        assert_eq!(
+            classify_interface("WLAN", "192.168.1.43".parse().unwrap()),
+            "wifi"
+        );
+        assert_eq!(
+            classify_interface("Ethernet", "10.0.0.8".parse().unwrap()),
+            "wired"
+        );
+        assert_eq!(
+            classify_interface(
+                "vEthernet (WSL (Hyper-V firewall))",
+                "172.24.16.1".parse().unwrap()
+            ),
+            "virtual"
+        );
+        assert_eq!(
+            classify_interface(
+                "VMware Network Adapter VMnet8",
+                "192.168.146.1".parse().unwrap()
+            ),
+            "virtual"
+        );
+        assert_eq!(
+            classify_interface("Docker Bridge", "172.17.0.1".parse().unwrap()),
+            "virtual"
+        );
+        assert_eq!(
+            classify_interface("Some Odd Adapter", "192.168.50.2".parse().unwrap()),
+            "other"
+        );
+    }
+
+    #[test]
+    fn far_candidates_put_vpn_first_and_flag_it_recommended() {
+        let interfaces = vec![
+            iface("vEthernet (WSL (Hyper-V firewall))", "172.24.16.1"),
+            iface("VMware Network Adapter VMnet8", "192.168.146.1"),
+            iface("Ethernet", "10.0.0.8"),
+            iface("Wi-Fi", "192.168.1.42"),
+            iface("Tailscale", "100.101.102.103"),
+            iface("WireGuard Tunnel", "10.9.0.2"),
+        ];
+        let candidates = build_network_candidates(
+            &interfaces,
+            Some("172.24.16.1".parse().unwrap()),
+            47823,
+            Some(47825),
+        );
+        let ips: Vec<&str> = candidates.iter().map(|c| c.ip.as_str()).collect();
+        assert_eq!(
+            ips,
+            vec![
+                "10.9.0.2",        // WireGuard VPN
+                "100.101.102.103", // Tailscale (CGNAT class)
+                "192.168.1.42",    // Wi-Fi
+                "10.0.0.8",        // Ethernet
+                "172.24.16.1",     // virtual, private
+                "192.168.146.1",   // virtual
+            ]
+        );
+        assert_eq!(candidates[0].kind, "vpn");
+        assert!(candidates[0].recommended && candidates[1].recommended);
+        assert!(candidates[2..].iter().all(|c| !c.recommended));
+        assert_eq!(candidates[0].pair_addr, "10.9.0.2:47823");
+        assert_eq!(
+            candidates[0].web_url.as_deref(),
+            Some("http://10.9.0.2:47825")
+        );
+        assert_eq!(candidates[0].name, "WireGuard Tunnel");
+        // Virtual adapters never outrank real Wi-Fi/wired ones in far mode.
+        let wifi_pos = ips.iter().position(|ip| *ip == "192.168.1.42").unwrap();
+        let virtual_pos = ips.iter().position(|ip| *ip == "172.24.16.1").unwrap();
+        assert!(wifi_pos < virtual_pos);
+    }
+
+    #[test]
+    fn far_candidates_dedupe_drop_unusable_and_omit_web_url_without_server() {
+        let interfaces = vec![
+            iface("Ethernet", "127.0.0.1"),
+            iface("Ethernet 2", "169.254.10.3"),
+            iface("Ethernet 3", "0.0.0.0"),
+            iface("Ethernet 4", "224.0.0.1"),
+            iface("Ethernet 5", "192.168.0.7"),
+            iface("Wi-Fi", "192.168.0.7"),
+        ];
+        let candidates = build_network_candidates(&interfaces, None, 47823, None);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].ip, "192.168.0.7");
+        // The duplicate IP is kept once, attributed to the higher-ranked
+        // (Wi-Fi) adapter that reported it.
+        assert_eq!(candidates[0].kind, "wifi");
+        assert_eq!(candidates[0].name, "Wi-Fi");
+        assert_eq!(candidates[0].web_url, None);
+        assert!(!candidates[0].recommended);
+    }
+
+    #[test]
+    fn far_candidates_fall_back_to_loopback_only_when_nothing_usable_exists() {
+        let interfaces = vec![iface("Ethernet", "127.0.0.1")];
+        let candidates = build_network_candidates(&interfaces, None, 47823, Some(47825));
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].kind, "loopback");
+        assert_eq!(candidates[0].ip, "127.0.0.1");
+        assert_eq!(candidates[0].name, "Loopback");
+        assert_eq!(candidates[0].pair_addr, "127.0.0.1:47823");
+        assert_eq!(
+            candidates[0].web_url.as_deref(),
+            Some("http://127.0.0.1:47825")
+        );
+        assert!(!candidates[0].recommended);
+
+        // And the live helper still returns at least one usable entry.
+        let live = network_candidates(47823, None);
+        assert!(!live.is_empty());
+        assert!(live.iter().all(|c| c.pair_addr.ends_with(":47823")));
+        assert!(live.iter().all(|c| c.web_url.is_none()));
     }
 }

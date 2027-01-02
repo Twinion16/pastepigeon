@@ -145,7 +145,7 @@ type SessionEnd = "closed" | "untrusted" | "goodbye";
 
 function friendlyConnectError(error: unknown): string {
   if (error instanceof ConnectionTimeoutError) {
-    return "could not reach the PC in time; make sure both devices are on the same Wi-Fi";
+    return "could not reach the PC in time; make sure it is awake and reachable over Wi-Fi, VPN or tunnel";
   }
   if (error instanceof ConnectionClosedError) {
     return "the connection to the PC was closed";

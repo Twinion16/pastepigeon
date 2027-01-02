@@ -201,7 +201,10 @@ export function DevicesView({
 
   const submitConnect = async () => {
     if (!connectDevice || !connectAddr.trim()) {
-      pushToast({ kind: "warning", message: "Choose a trusted device and enter its IP:port address." });
+      pushToast({
+        kind: "warning",
+        message: "Choose a trusted device and enter its address as hostname:port or IP:port.",
+      });
       return;
     }
     setConnecting(true);
@@ -472,9 +475,10 @@ export function DevicesView({
             <h3 id="connect-title">Connect to a trusted device</h3>
             <p>
               If the other device runs a PastePigeon host (for example the CLI node on another PC),
-              connect to it without pairing again. Both devices must already trust each other. A
-              successful address is remembered and redialled automatically when auto-reconnect is
-              on.
+              connect to it without pairing again. Both devices must already trust each other. Enter
+              a LAN address, or a reachable address for far-from-home links — a VPN/Tailscale IP or
+              hostname, public IP, or DDNS name. A successful address is remembered and redialled
+              automatically when auto-reconnect is on.
             </p>
           </div>
         </div>
@@ -491,10 +495,14 @@ export function DevicesView({
             </select>
           </label>
           <label className="field">
-            <span>Address (IP:port)</span>
+            <span>Address (hostname:port or IP:port)</span>
             <input
-              placeholder="192.168.1.25:47823"
+              placeholder="192.168.1.25:47823 or my-pc.tailnet.ts.net:47823"
               value={connectAddr}
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
               onChange={(e) => setConnectAddr(e.target.value)}
             />
           </label>

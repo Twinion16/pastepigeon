@@ -75,11 +75,30 @@ pub struct PairingInfoDto {
     /// Primary phone-web link and QR (first candidate).
     pub web_url: Option<String>,
     pub web_qr_svg: Option<String>,
-    /// Every candidate phone-web link, best LAN address first.
+    /// Every candidate phone-web link, best address first.
     pub web_candidates: Vec<WebCandidateDto>,
     pub host: String,
     pub expires_in_ms: u64,
     pub name: String,
+    /// True when this pairing window advertises a far-from-home address.
+    pub far_from_home: bool,
+}
+
+/// One network interface address the user can advertise when pairing with a
+/// device that is not on the same Wi-Fi (VPN/overlay first, then physical).
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkCandidateDto {
+    /// Interface display name as reported by the OS.
+    pub name: String,
+    /// `"vpn"`, `"wifi"`, `"wired"`, `"virtual"`, `"other"` or `"loopback"`.
+    pub kind: String,
+    pub ip: String,
+    /// `ip:listen_port` to paste into another device's manual connect field.
+    pub pair_addr: String,
+    /// `http://ip:web_port` when the phone web server is running.
+    pub web_url: Option<String>,
+    /// True for VPN/overlay addresses (Tailscale, WireGuard, ZeroTier, …).
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +115,10 @@ pub struct SettingsDto {
     pub web_port: u16,
     /// `"system"`, `"light"` or `"dark"` (persisted in `settings.json`).
     pub theme: String,
+    /// Last far-from-home address (`host:port`) used for pairing, or empty.
+    pub remote_host: String,
+    /// Last far-from-home phone web URL (`https://…`), or empty.
+    pub remote_web_url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

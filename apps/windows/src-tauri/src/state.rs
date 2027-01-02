@@ -114,6 +114,14 @@ pub struct Settings {
     /// Appearance preference (system / light / dark).
     #[serde(default)]
     pub theme: ThemeSetting,
+    /// Last far-from-home reachable address (`host:port`) used for pairing.
+    /// Empty means "use this PC's best detected address (VPN/overlay first)".
+    #[serde(default)]
+    pub remote_host: String,
+    /// Last far-from-home phone web URL (`https://…` or `http://…`). Empty
+    /// means "use LAN addresses".
+    #[serde(default)]
+    pub remote_web_url: String,
 }
 
 impl Default for Settings {
@@ -130,6 +138,8 @@ impl Default for Settings {
             web_enabled: true,
             web_port: DEFAULT_WEB_PORT,
             theme: ThemeSetting::System,
+            remote_host: String::new(),
+            remote_web_url: String::new(),
         }
     }
 }
@@ -204,8 +214,10 @@ pub struct ActiveOffer {
     pub offer: PairingOffer,
     pub uri: String,
     pub qr_svg: String,
-    /// Phone-web pairing links for every candidate LAN address, best first.
+    /// Phone-web pairing links for every candidate address, best first.
     pub web_candidates: Vec<WebCandidateDto>,
+    /// Whether the window was opened for a device that is not on the same LAN.
+    pub far_from_home: bool,
 }
 
 /// Commands sent to a live session thread.
@@ -263,7 +275,6 @@ pub struct ListenState {
 
 #[derive(Debug, Clone, Default)]
 pub struct WebListenState {
-    #[allow(dead_code)]
     pub local_addr: Option<SocketAddr>,
     /// Primary URL (first candidate), kept for convenience.
     pub url: Option<String>,
@@ -410,9 +421,10 @@ pub fn build_status(state: &AppState) -> StatusDto {
                 web_url,
                 web_qr_svg,
                 web_candidates: active.web_candidates.clone(),
-                host: active.offer.host.to_string(),
+                host: active.offer.host.clone(),
                 expires_in_ms: active.offer.remaining_ms(now),
                 name: active.offer.name.clone(),
+                far_from_home: active.far_from_home,
             }
         })
     };
@@ -464,6 +476,8 @@ pub fn build_status(state: &AppState) -> StatusDto {
             web_enabled: settings.web_enabled,
             web_port: settings.web_port,
             theme: settings.theme.as_str().to_string(),
+            remote_host: settings.remote_host.clone(),
+            remote_web_url: settings.remote_web_url.clone(),
         },
         data_dir: state.paths.dir.display().to_string(),
         received_dir: state.paths.received_dir().display().to_string(),
@@ -511,6 +525,8 @@ mod tests {
         assert_eq!(settings.theme, ThemeSetting::System);
         assert!(settings.web_enabled);
         assert_eq!(settings.web_port, DEFAULT_WEB_PORT);
+        assert!(settings.remote_host.is_empty());
+        assert!(settings.remote_web_url.is_empty());
     }
 
     #[test]

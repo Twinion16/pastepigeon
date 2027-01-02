@@ -67,6 +67,7 @@ pub fn run() {
             commands::set_lan_discovery,
             commands::set_autostart,
             commands::open_pairing,
+            commands::list_network_candidates,
             commands::close_pairing,
             commands::respond_pairing,
             commands::history_action,

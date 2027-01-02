@@ -6,6 +6,7 @@
 // in both directions, trusted reconnect, revocation and SAS declines.
 
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 
 import { PigeonClient } from "../src/lib/client";
@@ -422,6 +423,58 @@ async function testHostSentClipboard(): Promise<void> {
   }
 }
 
+function freeTcpPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        server.close();
+        reject(new Error("no TCP port assigned"));
+        return;
+      }
+      const port = address.port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+// Far-from-home addressing: the host advertises a DNS name (here `localhost`)
+// instead of its LAN IP, and the web client parses and dials that hostname.
+async function testHostnamePairing(): Promise<void> {
+  const dataDir = makeTempDir("hostname");
+  const port = await freeTcpPort();
+  const host = await startPairingHost({
+    dataDir,
+    name: "Far PC",
+    port,
+    extraArgs: ["--advertise", `LocalHost.:${port}`],
+  });
+  try {
+    const parsed = parsePairingUri(host.uriText);
+    assertEqual(parsed.host, `localhost:${port}`, "advertised URI uses the normalized hostname");
+    assertEqual(parsed.hostIp, "localhost", "hostIp is the hostname without port");
+    assertEqual(parsed.hostPort, port, "hostPort matches the advertised port");
+    assertEqual(host.address, `127.0.0.1:${port}`, "host still listens on its bind address");
+    const dialer = new RecordingDialer(parsed.hostIp, parsed.hostPort);
+    const client = makeClient(dialer);
+    try {
+      await reachSasScreen({ host, client, approve: true });
+      client.client.respondPairing(true);
+      await waitUntil(() => client.snapshot().phase === "connected", "connected via hostname");
+      const result = await client.client.sendText("hello via hostname");
+      assert(result.ok, `send via hostname: ${result.error}`);
+      await host.cli.waitForText("[clipboard] hello via hostname", "host received text over hostname");
+    } finally {
+      client.client.stop();
+    }
+  } finally {
+    await host.cli.kill();
+    removeDir(dataDir);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
@@ -464,6 +517,7 @@ async function main(): Promise<void> {
   failures += !(await runScenario("SAS declined by the host", testSasDeclineByHost)) ? 1 : 0;
   failures += !(await runScenario("SAS declined by the web user", testSasDeclineByWeb)) ? 1 : 0;
   failures += !(await runScenario("tampered host key in the link", testTamperedHostKey)) ? 1 : 0;
+  failures += !(await runScenario("pairing over an advertised hostname", testHostnamePairing)) ? 1 : 0;
 
   if (failures > 0) {
     console.error(`\n${failures} scenario(s) failed`);

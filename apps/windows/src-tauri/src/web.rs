@@ -1,10 +1,16 @@
-//! LAN HTTP server for the phone web client plus the WebSocket bridge that
+//! HTTP server for the phone web client plus the WebSocket bridge that
 //! tunnels binary WebSocket frames to the existing loopback Noise/TCP handler.
+//!
+//! The server always listens on the LAN (plain `http://` on the web port). For
+//! far-from-home use the user may forward a tunnel or VPN hostname to that
+//! port and save it as `remote_web_url`; that single origin is then also
+//! accepted on `/ws`.
 //!
 //! Hardening:
 //! - static assets only, embedded at compile time, with CSP and `no-store`;
-//! - `/ws` rejects foreign `Origin` headers and non-IP/non-localhost `Host`
-//!   headers (cross-site WebSocket and DNS-rebinding protection);
+//! - `/ws` rejects foreign `Origin` headers, non-IP/non-localhost `Host`
+//!   headers and anything that does not exactly match the one configured
+//!   remote web origin (cross-site WebSocket and DNS-rebinding protection);
 //! - per-IP upgrade rate limiting and a global connection semaphore;
 //! - graceful shutdown broadcasts to active WebSockets instead of waiting on
 //!   them, so toggling settings can never hang on a connected phone.
@@ -22,6 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use pigeon_core::normalize_host;
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream as TokioTcpStream;
@@ -43,6 +50,141 @@ const SHUTDOWN_WAIT: Duration = Duration::from_millis(1500);
 
 type IncomingHandler = Arc<dyn Fn(std::net::TcpStream) + Send + Sync + 'static>;
 
+fn default_scheme_port(scheme: &str) -> u16 {
+    if scheme == "https" {
+        443
+    } else {
+        80
+    }
+}
+
+/// Split an `http://` or `https://` prefix (case-insensitive) from the rest.
+fn scheme_prefix(value: &str) -> Option<(&'static str, &str)> {
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        Some(("https", &value[8..]))
+    } else if lower.starts_with("http://") {
+        Some(("http", &value[7..]))
+    } else {
+        None
+    }
+}
+
+/// Parse a `host[:port]` authority, defaulting the port when omitted.
+/// Returns the canonical host (unbracketed and lowercased) and effective port.
+fn parse_authority(value: &str, default_port: u16) -> Option<(String, u16)> {
+    if value.is_empty()
+        || value.len() > 255
+        || value.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '@' | ',')
+        })
+    {
+        return None;
+    }
+    fn parse_port(text: &str) -> Option<u16> {
+        if text.is_empty() || text.len() > 5 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = text.parse().ok()?;
+        (port != 0).then_some(port)
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inside = &rest[..end];
+        let after = &rest[end + 1..];
+        let host = normalize_host(&format!("[{inside}]")).ok()?;
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            parse_port(after.strip_prefix(':')?)?
+        };
+        return Some((host, port));
+    }
+    match value.matches(':').count() {
+        0 => Some((normalize_host(value).ok()?, default_port)),
+        1 => {
+            let (host, port) = value.rsplit_once(':')?;
+            Some((normalize_host(host).ok()?, parse_port(port)?))
+        }
+        _ => None,
+    }
+}
+
+/// A user-configured phone web URL for far-from-home use, e.g.
+/// `https://pc.example.com` or `http://my-pc.tailnet.ts.net:47825`.
+///
+/// Only an origin is accepted: scheme (`http`/`https`), host and optional
+/// port, with an optional single trailing slash. The web client itself is
+/// still served by this PC; a tunnel, VPN or port-forward is expected to
+/// forward that hostname to the local web port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWebOrigin {
+    /// `"http"` or `"https"`.
+    pub scheme: String,
+    /// Canonical host without brackets: IPv4 literal, compressed IPv6 or
+    /// lowercased DNS name.
+    pub host: String,
+    /// Effective port (defaults to 80 for http, 443 for https).
+    pub port: u16,
+}
+
+impl RemoteWebOrigin {
+    /// Parse and canonicalise an entered or saved remote web URL. Blank input
+    /// means "not configured" (`Ok(None)`).
+    pub fn parse(input: &str) -> Result<Option<Self>, String> {
+        const SHAPE: &str =
+            "Phone web URL must look like https://your-host or http://host:port (no path).";
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let Some((scheme, rest)) = scheme_prefix(trimmed) else {
+            return Err("Phone web URL must start with https:// or http://.".into());
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        let (host, port) = parse_authority(authority, default_scheme_port(scheme))
+            .ok_or_else(|| SHAPE.to_string())?;
+        Ok(Some(Self {
+            scheme: scheme.to_string(),
+            host,
+            port,
+        }))
+    }
+
+    /// Canonical text form without a trailing slash and without a redundant
+    /// default port.
+    pub fn canonical(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_scheme_port(&self.scheme) {
+            format!("{}://{host}", self.scheme)
+        } else {
+            format!("{}://{host}:{}", self.scheme, self.port)
+        }
+    }
+
+    /// Whether a `Host` header authority (`host` or `host:port`) denotes this
+    /// origin. A missing port means the scheme's default port.
+    pub fn authority_matches(&self, value: &str) -> bool {
+        match parse_authority(value, default_scheme_port(&self.scheme)) {
+            Some((host, port)) => host == self.host && port == self.port,
+            None => false,
+        }
+    }
+
+    /// Whether an `Origin` header value (`scheme://host[:port]`) denotes this
+    /// origin. Scheme, host and effective port must all match.
+    pub fn origin_matches(&self, origin: &str) -> bool {
+        let Some((scheme, rest)) = scheme_prefix(origin) else {
+            return false;
+        };
+        scheme == self.scheme && self.authority_matches(rest)
+    }
+}
+
 #[derive(Clone)]
 struct WebCtx {
     incoming: IncomingHandler,
@@ -52,6 +194,9 @@ struct WebCtx {
     shutdown: watch::Receiver<bool>,
     /// TCP port the web server is bound to, used to validate Host/Origin.
     port: u16,
+    /// Optional configured remote web origin accepted on `/ws` in addition to
+    /// the local LAN/loopback origin.
+    remote: Option<RemoteWebOrigin>,
 }
 
 pub struct WebServerHandle {
@@ -92,10 +237,19 @@ impl Drop for WebServerHandle {
 }
 
 pub fn spawn_web_server(app: AppHandle) -> Option<WebServerHandle> {
-    let (enabled, port) = {
+    let (enabled, port, remote) = {
         let state = app.state::<AppState>();
         let settings = state.settings.lock_ok();
-        (settings.web_enabled, settings.web_port)
+        // A stored remote URL that no longer parses is ignored (fail closed):
+        // only local origins are accepted until the user saves a valid one.
+        let remote = match RemoteWebOrigin::parse(&settings.remote_web_url) {
+            Ok(remote) => remote,
+            Err(error) => {
+                eprintln!("pastepigeon: ignoring saved remote web URL: {error}");
+                None
+            }
+        };
+        (settings.web_enabled, settings.web_port, remote)
     };
     if !enabled || port == 0 {
         set_web_state(&app, WebListenState::default());
@@ -191,6 +345,7 @@ pub fn spawn_web_server(app: AppHandle) -> Option<WebServerHandle> {
                 rate: Arc::new(RateLimiter::new(WS_RATE_LIMIT, WS_RATE_WINDOW)),
                 shutdown: shutdown_rx.clone(),
                 port: bound_port,
+                remote,
             };
             let mut graceful_rx = shutdown_rx;
             let graceful = async move {
@@ -252,7 +407,7 @@ fn security_headers() -> [(header::HeaderName, HeaderValue); 7] {
         (
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'; connect-src 'self' ws:; img-src 'self' data: blob:; style-src 'self'; script-src 'self'",
+                "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self'; script-src 'self'",
             ),
         ),
         (
@@ -329,8 +484,13 @@ fn parse_local_authority(value: &str, expected_port: u16) -> Option<String> {
 
 /// Validate the `Host` header and, when present, the `Origin` header for the
 /// WebSocket endpoint. Browsers always send `Origin`; non-browser clients may
-/// omit it, but `Host` is still required to be a local IP or localhost.
-fn ws_headers_allowed(headers: &HeaderMap, port: u16) -> bool {
+/// omit it, but `Host` must still match an allowed origin.
+///
+/// Two origins are accepted, never a mix of the two:
+/// - the PC's own LAN/loopback address on the bound port over `http://`;
+/// - the single configured remote web origin (for VPN/tunnel access) with its
+///   own scheme, host and effective port.
+fn ws_headers_allowed(headers: &HeaderMap, port: u16, remote: Option<&RemoteWebOrigin>) -> bool {
     let hosts: Vec<&HeaderValue> = headers.get_all(header::HOST).iter().collect();
     if hosts.len() != 1 {
         return false;
@@ -338,9 +498,11 @@ fn ws_headers_allowed(headers: &HeaderMap, port: u16) -> bool {
     let Ok(host_value) = hosts[0].to_str() else {
         return false;
     };
-    let Some(normalized_host) = parse_local_authority(host_value, port) else {
+    let local_host = parse_local_authority(host_value, port);
+    let remote_host = remote.is_some_and(|origin| origin.authority_matches(host_value));
+    if local_host.is_none() && !remote_host {
         return false;
-    };
+    }
 
     let origins: Vec<&HeaderValue> = headers.get_all(header::ORIGIN).iter().collect();
     match origins.len() {
@@ -349,15 +511,14 @@ fn ws_headers_allowed(headers: &HeaderMap, port: u16) -> bool {
             let Ok(origin) = origins[0].to_str() else {
                 return false;
             };
-            let bytes = origin.as_bytes();
-            let is_http = bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://");
-            if !is_http {
-                return false;
-            }
-            let Some(normalized_origin) = parse_local_authority(&origin[7..], port) else {
-                return false;
-            };
-            normalized_origin == normalized_host
+            let local_ok = local_host.as_ref().is_some_and(|expected| {
+                origin.len() >= 7
+                    && origin.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+                    && parse_local_authority(&origin[7..], port).as_ref() == Some(expected)
+            });
+            let remote_ok =
+                remote.is_some_and(|remote| remote_host && remote.origin_matches(origin));
+            local_ok || remote_ok
         }
         _ => false,
     }
@@ -370,7 +531,7 @@ async fn ws_upgrade(
 ) -> Response {
     // Validate headers before running the WebSocket extractor so foreign
     // origins and DNS-rebinding hosts are always rejected with 403.
-    if !ws_headers_allowed(request.headers(), ctx.port) {
+    if !ws_headers_allowed(request.headers(), ctx.port, ctx.remote.as_ref()) {
         return (StatusCode::FORBIDDEN, "origin or host not allowed").into_response();
     }
     if !ctx.rate.allow(peer.ip()) {
@@ -500,7 +661,11 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use tower::ServiceExt;
 
-    fn test_ctx(port: u16, incoming: IncomingHandler) -> (WebCtx, watch::Sender<bool>) {
+    fn test_ctx(
+        port: u16,
+        incoming: IncomingHandler,
+        remote: Option<RemoteWebOrigin>,
+    ) -> (WebCtx, watch::Sender<bool>) {
         let (tx, rx) = watch::channel(false);
         (
             WebCtx {
@@ -510,6 +675,7 @@ mod tests {
                 rate: Arc::new(RateLimiter::new(WS_RATE_LIMIT, WS_RATE_WINDOW)),
                 shutdown: rx,
                 port,
+                remote,
             },
             tx,
         )
@@ -550,26 +716,30 @@ mod tests {
                 ("host", "192.168.1.5:47825"),
                 ("origin", "http://192.168.1.5:47825")
             ]),
-            port
+            port,
+            None
         ));
         assert!(ws_headers_allowed(
             &headers(&[
                 ("host", "localhost:47825"),
                 ("origin", "http://LOCALHOST:47825")
             ]),
-            port
+            port,
+            None
         ));
         assert!(ws_headers_allowed(
             &headers(&[
                 ("host", "[fe80::1]:47825"),
                 ("origin", "http://[fe80::1]:47825")
             ]),
-            port
+            port,
+            None
         ));
         // Non-browser clients may omit Origin, but Host must still be local.
         assert!(ws_headers_allowed(
             &headers(&[("host", "10.0.0.7:47825")]),
-            port
+            port,
+            None
         ));
 
         let bad = [
@@ -606,15 +776,204 @@ mod tests {
         ];
         for case in bad {
             assert!(
-                !ws_headers_allowed(&headers(&case), port),
+                !ws_headers_allowed(&headers(&case), port, None),
                 "should have rejected {case:?}"
             );
         }
     }
 
+    #[test]
+    fn remote_web_origin_parses_and_canonicalizes() {
+        assert_eq!(RemoteWebOrigin::parse("").unwrap(), None);
+        assert_eq!(RemoteWebOrigin::parse("   ").unwrap(), None);
+
+        let https = RemoteWebOrigin::parse("  HTTPS://My-PC.Example.COM./  ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(https.scheme, "https");
+        assert_eq!(https.host, "my-pc.example.com");
+        assert_eq!(https.port, 443);
+        assert_eq!(https.canonical(), "https://my-pc.example.com");
+
+        let explicit = RemoteWebOrigin::parse("https://my-pc.example.com:8443/")
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit.canonical(), "https://my-pc.example.com:8443");
+        let default_explicit = RemoteWebOrigin::parse("https://my-pc.example.com:443")
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_explicit, https);
+
+        let http = RemoteWebOrigin::parse("http://100.64.0.7:47825")
+            .unwrap()
+            .unwrap();
+        assert_eq!(http.canonical(), "http://100.64.0.7:47825");
+        let http_default = RemoteWebOrigin::parse("http://100.64.0.7:80")
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_default.canonical(), "http://100.64.0.7");
+
+        let v6 = RemoteWebOrigin::parse("https://[FD00:0::1]:9443/")
+            .unwrap()
+            .unwrap();
+        assert_eq!(v6.host, "fd00::1");
+        assert_eq!(v6.port, 9443);
+        assert_eq!(v6.canonical(), "https://[fd00::1]:9443");
+        let v6_default = RemoteWebOrigin::parse("https://[fd00::1]")
+            .unwrap()
+            .unwrap();
+        assert_eq!(v6_default.canonical(), "https://[fd00::1]");
+
+        for bad in [
+            "ftp://example.com",
+            "example.com",
+            "https://",
+            "http:///path",
+            "https://example.com/path",
+            "https://example.com//",
+            "https://example.com?x=1",
+            "https://example.com#frag",
+            "https://user@example.com",
+            "https://example.com:0",
+            "https://example.com:70000",
+            "https://example.com:",
+            "https://exa mple.com",
+            "https://-bad.example",
+            "https://[fd00::1",
+            "https://fd00::1",
+            "https://[not-v6]:443",
+            "https://999.1.1.1",
+        ] {
+            assert!(
+                RemoteWebOrigin::parse(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_origin_is_allowed_without_mixing_local_and_remote() {
+        let port = 47825;
+        let remote = RemoteWebOrigin::parse("https://pc.example.com").unwrap();
+        let remote_ref = remote.as_ref();
+
+        // Remote host with matching browser Origin, default HTTPS port omitted.
+        assert!(ws_headers_allowed(
+            &headers(&[
+                ("host", "pc.example.com"),
+                ("origin", "https://pc.example.com"),
+            ]),
+            port,
+            remote_ref
+        ));
+        // Explicit default port and case-insensitive scheme/host still match.
+        assert!(ws_headers_allowed(
+            &headers(&[
+                ("host", "PC.Example.COM:443"),
+                ("origin", "HTTPS://pc.example.com:443"),
+            ]),
+            port,
+            remote_ref
+        ));
+        // Non-browser clients may omit Origin when Host matches the remote origin.
+        assert!(ws_headers_allowed(
+            &headers(&[("host", "pc.example.com")]),
+            port,
+            remote_ref
+        ));
+        // The LAN origin keeps working while a remote URL is configured.
+        assert!(ws_headers_allowed(
+            &headers(&[
+                ("host", "192.168.1.5:47825"),
+                ("origin", "http://192.168.1.5:47825"),
+            ]),
+            port,
+            remote_ref
+        ));
+
+        // Remote host without a configured remote URL is rejected.
+        assert!(!ws_headers_allowed(
+            &headers(&[
+                ("host", "pc.example.com"),
+                ("origin", "https://pc.example.com"),
+            ]),
+            port,
+            None
+        ));
+
+        for case in [
+            // Scheme and port must match the configured remote origin.
+            vec![
+                ("host", "pc.example.com"),
+                ("origin", "http://pc.example.com"),
+            ],
+            vec![
+                ("host", "pc.example.com:47825"),
+                ("origin", "https://pc.example.com:47825"),
+            ],
+            vec![
+                ("host", "pc.example.com"),
+                ("origin", "https://pc.example.com:8443"),
+            ],
+            // Mixed local/remote combinations are rejected.
+            vec![
+                ("host", "pc.example.com"),
+                ("origin", "http://192.168.1.5:47825"),
+            ],
+            vec![
+                ("host", "192.168.1.5:47825"),
+                ("origin", "https://pc.example.com"),
+            ],
+            // Other remote-looking hosts are rejected.
+            vec![
+                ("host", "evil.example.com"),
+                ("origin", "https://evil.example.com"),
+            ],
+            vec![
+                ("host", "sub.pc.example.com"),
+                ("origin", "https://sub.pc.example.com"),
+            ],
+            vec![("host", "pc.example.com"), ("origin", "null")],
+            // LAN origin with an explicit default port mismatch stays rejected.
+            vec![
+                ("host", "192.168.1.5:47825"),
+                ("origin", "http://192.168.1.5"),
+            ],
+        ] {
+            assert!(
+                !ws_headers_allowed(&headers(&case), port, remote_ref),
+                "should have rejected {case:?}"
+            );
+        }
+
+        // Non-default remote port: host and origin must carry the same port.
+        let custom = RemoteWebOrigin::parse("http://100.64.0.7:47825").unwrap();
+        assert!(ws_headers_allowed(
+            &headers(&[
+                ("host", "100.64.0.7:47825"),
+                ("origin", "http://100.64.0.7:47825"),
+            ]),
+            port,
+            custom.as_ref()
+        ));
+        assert!(!ws_headers_allowed(
+            &headers(&[("host", "100.64.0.7"), ("origin", "http://100.64.0.7"),]),
+            port,
+            custom.as_ref()
+        ));
+        assert!(!ws_headers_allowed(
+            &headers(&[
+                ("host", "100.64.0.7:47825"),
+                ("origin", "https://100.64.0.7:47825"),
+            ]),
+            port,
+            custom.as_ref()
+        ));
+    }
+
     #[tokio::test]
     async fn serves_embedded_assets_with_security_headers() {
-        let (ctx, _shutdown) = test_ctx(47825, echo_handler());
+        let (ctx, _shutdown) = test_ctx(47825, echo_handler(), None);
         let router = build_router(ctx);
 
         let cases = [
@@ -656,12 +1015,13 @@ mod tests {
                 response_headers.get(header::REFERRER_POLICY).unwrap(),
                 "no-referrer"
             );
-            assert!(response_headers
+            let csp = response_headers
                 .get(header::CONTENT_SECURITY_POLICY)
                 .unwrap()
                 .to_str()
-                .unwrap()
-                .contains("default-src 'self'"));
+                .unwrap();
+            assert!(csp.contains("default-src 'self'"));
+            assert!(csp.contains("connect-src 'self' ws: wss:"));
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -711,8 +1071,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_route_accepts_configured_remote_origin_only() {
+        let remote = RemoteWebOrigin::parse("https://pc.example.com").unwrap();
+        let (ctx, _shutdown) = test_ctx(47825, echo_handler(), remote);
+        let router = build_router(ctx);
+        let peer: SocketAddr = "203.0.113.9:54321".parse().unwrap();
+
+        // Allowed header pairs pass the header gate and reach the WebSocket
+        // extractor (`oneshot` has no real `OnUpgrade`, so it answers 426).
+        let allowed = router
+            .clone()
+            .oneshot(ws_upgrade_request(
+                "pc.example.com",
+                Some("https://pc.example.com"),
+                peer,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::UPGRADE_REQUIRED);
+        let without_origin = router
+            .clone()
+            .oneshot(ws_upgrade_request("pc.example.com", None, peer))
+            .await
+            .unwrap();
+        assert_eq!(without_origin.status(), StatusCode::UPGRADE_REQUIRED);
+
+        for (host, origin) in [
+            ("pc.example.com", Some("http://pc.example.com")),
+            ("192.168.1.5:47825", Some("https://pc.example.com")),
+            ("pc.example.com", Some("http://192.168.1.5:47825")),
+            ("evil.example.com", Some("https://evil.example.com")),
+        ] {
+            let rejected = router
+                .clone()
+                .oneshot(ws_upgrade_request(host, origin, peer))
+                .await
+                .unwrap();
+            assert_eq!(
+                rejected.status(),
+                StatusCode::FORBIDDEN,
+                "{host} / {origin:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn ws_route_rejects_bad_origin_bad_host_and_rate_limits() {
-        let (ctx, _shutdown) = test_ctx(47825, echo_handler());
+        let (ctx, _shutdown) = test_ctx(47825, echo_handler(), None);
         let router = build_router(ctx);
         let peer: SocketAddr = "192.168.1.50:54321".parse().unwrap();
 
@@ -828,7 +1233,7 @@ mod tests {
     async fn websocket_bridge_pumps_binary_frames_and_shutdown_closes_active_connections() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (ctx, shutdown_tx) = test_ctx(port, echo_handler());
+        let (ctx, shutdown_tx) = test_ctx(port, echo_handler(), None);
         let server_ctx = ctx.clone();
         let mut serve_rx = ctx.shutdown.clone();
         let server = tokio::spawn(async move {

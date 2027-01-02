@@ -442,7 +442,9 @@ export function SettingsView({
           <div>
             <h3 id="web-title">Phone web client</h3>
             <p>
-              Lets a phone connect from its browser on the same Wi-Fi. The page is served by this PC over plain HTTP; clipboard and file data is still end-to-end encrypted inside the page.
+              Lets a phone connect from its browser on the same Wi-Fi, or from far away through a
+              VPN/Tailscale address or an HTTPS tunnel you set up to this PC. The page is served by
+              this PC; clipboard and file data is still end-to-end encrypted inside the page.
             </p>
           </div>
         </div>
@@ -504,9 +506,44 @@ export function SettingsView({
             {status.web_error ? <span className="danger"> — {status.web_error}</span> : null}
           </p>
           <p className="muted small">
-            If a phone can&rsquo;t open the page, allow PastePigeon through Windows Firewall on TCP
-            47823 (device sync) and TCP 47825 (web page), and make sure both devices are on the
-            same Wi-Fi. Guest networks and AP isolation block device-to-device traffic.
+            <strong>Far from home:</strong>{" "}
+            {status.settings.remote_host || status.settings.remote_web_url ? (
+              <>
+                {status.settings.remote_host ? (
+                  <>
+                    last address{" "}
+                    <span className="mono">{status.settings.remote_host}</span>
+                  </>
+                ) : (
+                  "address auto-detected"
+                )}
+                {status.settings.remote_web_url ? (
+                  <>
+                    {status.settings.remote_host ? " · " : ""}
+                    phone web URL{" "}
+                    <span className="mono">{status.settings.remote_web_url}</span>
+                  </>
+                ) : null}
+                . Change or clear these in{" "}
+                <strong>Pair a device → Far from home</strong>.
+              </>
+            ) : (
+              <>
+                nothing saved yet. Open <strong>Pair a device → Far from home</strong> to pair
+                across networks using a VPN/Tailscale address, a forwarded port, or an HTTPS
+                tunnel.
+              </>
+            )}
+          </p>
+          <p className="muted small">
+            If a phone can&rsquo;t open the page, allow PastePigeon through Windows Firewall on TCP{" "}
+            {status.listen_port} (device sync)
+            {status.settings.web_port > 0
+              ? ` and TCP ${status.settings.web_port} (web page)`
+              : ""}
+            , and make sure both devices are on the same Wi-Fi. Guest networks and AP isolation
+            block device-to-device traffic. For far from home, your VPN, tunnel or port forward
+            must reach those ports on this PC.
           </p>
           <p className="muted small">
             Browser limits: the page must stay open while you use it — there is no background
@@ -516,10 +553,12 @@ export function SettingsView({
           </p>
           <p className="muted small">
             Security note: on plain HTTP the browser cannot guarantee the page JavaScript was not
-            modified by an active attacker on the local network. Only use it on trusted Wi-Fi and
-            confirm the 6-digit code on this PC. The browser&rsquo;s identity and pairing trust are
-            kept in this page&rsquo;s localStorage and in this PC&rsquo;s trust store until you
-            forget the browser in Devices.
+            modified by an active attacker on the network. That applies on untrusted Wi-Fi and to
+            plain-HTTP far-from-home paths such as a forwarded port or VPN address; an HTTPS
+            tunnel to the web port protects the page itself. Only use plain HTTP on networks you
+            trust and confirm the 6-digit code on this PC. The browser&rsquo;s identity and pairing
+            trust are kept in this page&rsquo;s localStorage and in this PC&rsquo;s trust store
+            until you forget the browser in Devices.
           </p>
         </div>
       </section>

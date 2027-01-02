@@ -27,7 +27,7 @@ The first milestone must deliver a working **MVP: Windows + Android text sync wi
 
 ### 2. Transport: length-prefixed Noise frames over LAN TCP first
 
-- Protocol v1 opens a direct TCP connection (default port `47823`) on the local network or reachable VPN. Pairing links carry `IP:port`, a one-time token, and the host's static public key; QR codes encode that link.
+- Protocol v1 opens a direct TCP connection (default port `47823`) to a reachable address: a local-network/VPN address, or a user-supplied public/DDNS/tunnel-forwarded hostname when the user has made that path reachable. Pairing links carry `host:port`, a one-time token, and the host's static public key; QR codes encode that link. PastePigeon does not provide rendezvous, NAT traversal, or a relay.
 - Each Noise transport message is one JSON `WireMessage` in a 4-byte big-endian length-prefixed frame, with a hard 128 KiB plaintext cap.
 - Remote connectivity (NAT traversal, relay, rendezvous) is deliberately deferred. When added, signalling will introduce devices only; clipboard items will remain end-to-end encrypted and are never stored by any server.
 
@@ -67,7 +67,7 @@ The first milestone must deliver a working **MVP: Windows + Android text sync wi
 **Negative / trade-offs**
 
 - Two languages on the desktop (Rust + TypeScript) and three on Android once JNI is added; contributors need Rust and either web or mobile experience.
-- LAN-only v1 means pairing across separate networks fails; users need a shared LAN or VPN and must deal with Windows Firewall prompts on first listen.
+- No automatic NAT traversal/relay means cross-network pairing only works when the user supplies a reachable path (VPN/overlay, port forwarding, DDNS/public IP, or a tunnel to the web port); users must also deal with firewall prompts on first listen.
 - Identity keys and history are stored as plain JSON under the user's profile (protected by OS account and disk permissions, not application-level encryption). This is documented in `SECURITY.md`; encrypting at rest with OS keystores is a future milestone.
 - The Android scaffold cannot be compiled on the original Windows machine (no JDK/SDK); CI is the first place it compiles. iOS code cannot even be written on Windows.
 - `snow` and `blake3` are well-regarded RustCrypto ecosystem crates, but PastePigeon has not yet had an independent security audit.

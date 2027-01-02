@@ -17,6 +17,12 @@ pub enum Error {
     #[error("invalid pairing link: {0}")]
     PairingUri(String),
 
+    #[error("invalid address: {0}")]
+    InvalidAddress(String),
+
+    #[error("could not resolve address: {0}")]
+    Resolve(String),
+
     #[error("invalid clipboard item: {0}")]
     InvalidItem(String),
 

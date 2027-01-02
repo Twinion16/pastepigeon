@@ -34,11 +34,28 @@ export interface PairingInfoDto {
   qr_svg: string;
   web_url: string | null;
   web_qr_svg: string | null;
-  /** Phone-web pairing links for every candidate LAN address, best first. */
+  /** Phone-web pairing links for every candidate address, best first. */
   web_candidates: WebCandidateDto[];
   host: string;
   expires_in_ms: number;
   name: string;
+  /** True when this pairing window advertises a far-from-home address. */
+  far_from_home: boolean;
+}
+
+/** One network address this PC can advertise for far-from-home pairing. */
+export interface NetworkCandidateDto {
+  /** Interface display name as reported by the OS. */
+  name: string;
+  /** "vpn", "wifi", "wired", "virtual", "other" or "loopback". */
+  kind: string;
+  ip: string;
+  /** `ip:listen_port` to paste into another device's manual connect field. */
+  pair_addr: string;
+  /** `http://ip:web_port` while the phone web server is running. */
+  web_url: string | null;
+  /** True for VPN/overlay addresses (Tailscale, WireGuard, ZeroTier, …). */
+  recommended: boolean;
 }
 
 export interface SettingsDto {
@@ -53,6 +70,10 @@ export interface SettingsDto {
   web_port: number;
   /** Persisted appearance preference (`settings.json`). */
   theme: ThemePref;
+  /** Last far-from-home address (`host:port`) used for pairing, or empty. */
+  remote_host: string;
+  /** Last far-from-home phone web URL (`https://…`), or empty. */
+  remote_web_url: string;
 }
 
 export interface StatusDto {

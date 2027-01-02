@@ -14,6 +14,8 @@ Covers:
   * LAN discovery probe/announce and `pigeon send --discover`
   * file transfer (`pigeon send-file`): multi-chunk file and zero-byte file,
     integrity verified by the receiver, saved under the requested folder
+  * far-from-home addressing: `host --pair --advertise <hostname:port>`, pairing
+    over a hostname, and trusted reconnect via hostname:port
 """
 import os
 import re
@@ -48,6 +50,12 @@ def spawn(args, **kw):
 
 def free_udp_port():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def free_tcp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
@@ -221,6 +229,60 @@ def main():
         leftover = [n for n in os.listdir(recv_dir) if n.endswith(".part")]
         assert not leftover, f"temporary part files left behind: {leftover}"
         print("[ok] file transfer: multi-chunk + zero-byte files verified and saved")
+
+        # 7. Far-from-home addressing: advertise a hostname in the pairing link,
+        # pair over that hostname, then reconnect to it as a trusted device.
+        far_host_dir = os.path.join(root, "far-host")
+        far_guest_dir = os.path.join(root, "far-guest")
+        port = free_tcp_port()
+        advertised = f"LocalHost.:{port}"
+        host7 = spawn(
+            [EXE, "--data-dir", far_host_dir, "host", "--bind", f"127.0.0.1:{port}",
+             "--pair", "--advertise", advertised, "--yes", "--once",
+             "--send", "hello over a hostname"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        m, h7_lines = wait_for_line(host7, r"^PAIRING_URI=(\S+)")
+        far_uri = m.group(1)
+        assert f"host=localhost%3A{port}" in far_uri, far_uri
+        joined7 = run(["--data-dir", far_guest_dir, "join", far_uri, "--yes",
+                       "--send", "pairing via hostname"])
+        h7_out, _ = host7.communicate(timeout=30)
+        h7_text = "\n".join(h7_lines) + h7_out
+        assert joined7.returncode == 0, joined7.stdout + joined7.stderr
+        assert host7.returncode == 0, h7_text
+        assert f"(localhost:{port})" in joined7.stdout, joined7.stdout
+        assert "pairing via hostname" in h7_text, h7_text
+        assert "hello over a hostname" in joined7.stdout, joined7.stdout
+        far_hid = re.search(
+            r"device_id:\s+([0-9a-f]{32})", run(["--data-dir", far_host_dir, "info"]).stdout
+        ).group(1)
+
+        host8 = spawn(
+            [EXE, "--data-dir", far_host_dir, "host", "--bind", f"127.0.0.1:{port}",
+             "--once", "--send", "reply over a hostname"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        wait_for_line(host8, r"LISTENING addr=")
+        sent8 = run(["--data-dir", far_guest_dir, "send", f"localhost:{port}",
+                     "--device", far_hid, "--text", "trusted via hostname"])
+        h8_out, _ = host8.communicate(timeout=30)
+        assert sent8.returncode == 0, sent8.stdout + sent8.stderr
+        assert "trusted via hostname" in h8_out, h8_out
+        assert "reply over a hostname" in sent8.stdout, sent8.stdout
+        print("[ok] far-from-home: --advertise hostname pairing + trusted reconnect via hostname")
+
+        bad7 = run(["--data-dir", far_host_dir, "host", "--bind", "127.0.0.1:0",
+                    "--pair", "--advertise", "not a host"])
+        assert bad7.returncode != 0 and "advertise" in (bad7.stdout + bad7.stderr).lower(), (
+            bad7.stdout + bad7.stderr
+        )
+        bad8 = run(["--data-dir", far_host_dir, "host", "--bind", "127.0.0.1:0",
+                    "--advertise", f"localhost:{port}"])
+        assert bad8.returncode != 0 and "--pair" in (bad8.stdout + bad8.stderr), (
+            bad8.stdout + bad8.stderr
+        )
+        print("[ok] far-from-home: invalid --advertise values are rejected")
 
         print("ALL E2E CHECKS PASSED")
     finally:

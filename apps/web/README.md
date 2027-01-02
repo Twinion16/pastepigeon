@@ -1,8 +1,10 @@
 # PastePigeon phone web client
 
 A small, dependency-light browser client for PastePigeon. The Windows app
-serves this bundle from the PC itself on the local network; there is **no
-cloud relay and no hosted service**. The same protocol (Noise XX /
+serves this bundle from the PC itself; there is **no cloud relay and no hosted
+service**. A phone can load it on the same Wi-Fi/LAN, over a shared VPN or
+overlay network (for example Tailscale or WireGuard), or through a tunnel /
+port-forward that you point at the PC's web port. The same protocol (Noise XX /
 ChaCha20-Poly1305) runs inside the browser page, so the PC and the phone still
 verify a 6-digit code before any clipboard data is exchanged.
 
@@ -17,23 +19,32 @@ verify a 6-digit code before any clipboard data is exchanged.
   `apps/windows/src-tauri/src/web.rs`), so build this app before building the
   Tauri app.
 - Pairing links look like
-  `http://<pc-lan-ip>:47825/#pair=<base64url pairing URI>`. The PC's web server
-  validates `Host` and `Origin` on `/ws`, serves only the embedded static
-  assets with a strict CSP, and rate-limits new connections per source IP.
+  `http://<pc-lan-ip>:47825/#pair=<base64url pairing URI>`, or
+  `https://<your-tunnel-host>/#pair=<base64url pairing URI>` when a phone web
+  URL is configured for far-from-home use. The PC's web server validates `Host`
+  and `Origin` on `/ws` (LAN IP / `localhost` on the bound port, or exactly the
+  one configured remote web URL), serves only the embedded static assets with a
+  strict CSP, and rate-limits new connections per source IP.
 
 ## Browser and OS limits (by design, not bugs)
 
-- **LAN only.** Both devices must be on the same Wi-Fi/LAN (guest networks and
-  AP isolation block device-to-device traffic). The page is served over plain
-  `http://` on the local network.
+- **Reachability, not magic.** There is no PastePigeon relay, signalling server
+  or NAT traversal. Both devices need a network path between them: the same
+  Wi-Fi/LAN (guest networks and AP isolation block device-to-device traffic), a
+  shared VPN/overlay such as Tailscale or WireGuard, or a router port-forward /
+  tunnel that reaches the PC's web port. On the LAN the page is served over
+  plain `http://`.
 - **No background sync.** The tab must stay open; closing it ends the session.
 - **No automatic phone clipboard access.** Browsers cannot read the phone's
   clipboard in the background, so copy on the phone, paste into the page and
   tap **Send**. Copying an item from the PC uses the browser clipboard API and
   falls back to manual selection when the browser blocks it.
-- **Plain-HTTP limitation.** Over `http://` the browser cannot guarantee the
-  page JavaScript was not tampered with by an active attacker on the LAN. Use
-  it only on trusted Wi-Fi and always compare the 6-digit code on the PC.
+- **Plain-HTTP limitation.** Over `http://` (LAN, VPN or a port-forwarded IP)
+  the browser cannot guarantee the page JavaScript was not tampered with by an
+  active attacker on the network path, and some clipboard APIs need a secure
+  context. Prefer an `https://` tunnel for far-from-home phone use, and always
+  compare the 6-digit code on the PC. Noise XX protects the session contents,
+  not the initial page load over plain HTTP.
 - **Trust location.** This browser's device key and pairing trust live in the
   page's `localStorage` (or memory in private browsing). The PC remembers the
   browser as a trusted device until you forget it in the Devices tab. Clearing

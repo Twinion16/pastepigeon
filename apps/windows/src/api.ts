@@ -1,5 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { HistoryDto, ReceivedFileDto, StatusDto, ThemePref } from "./types";
+import type {
+  HistoryDto,
+  NetworkCandidateDto,
+  ReceivedFileDto,
+  StatusDto,
+  ThemePref,
+} from "./types";
 
 export async function getStatus(): Promise<StatusDto> {
   return invoke<StatusDto>("get_status");
@@ -47,8 +53,32 @@ export async function setAutostart(enabled: boolean): Promise<StatusDto> {
   return invoke<StatusDto>("set_autostart", { enabled });
 }
 
-export async function openPairing(ttlSecs?: number): Promise<StatusDto> {
-  return invoke<StatusDto>("open_pairing", { ttlSecs: ttlSecs ?? null });
+export interface OpenPairingOptions {
+  /** Advertise a user-supplied reachable address instead of the LAN address. */
+  farFromHome?: boolean;
+  /** Reachable `hostname:port` (VPN/Tailscale IP, public IP or DDNS name). */
+  remoteHost?: string;
+  /** `https://…` tunnel or `http(s)://…` VPN/forwarded origin for the phone web client. */
+  remoteWebUrl?: string;
+}
+
+export async function openPairing(
+  ttlSecs?: number,
+  opts?: OpenPairingOptions,
+): Promise<StatusDto> {
+  // LAN calls omit the far options (null), so saved far-from-home values are
+  // left untouched; passing empty strings in far mode clears them.
+  return invoke<StatusDto>("open_pairing", {
+    ttlSecs: ttlSecs ?? null,
+    farFromHome: opts?.farFromHome ?? null,
+    remoteHost: opts?.remoteHost ?? null,
+    remoteWebUrl: opts?.remoteWebUrl ?? null,
+  });
+}
+
+/** Network addresses this PC can advertise when pairing from another network. */
+export async function listNetworkCandidates(): Promise<NetworkCandidateDto[]> {
+  return invoke<NetworkCandidateDto[]>("list_network_candidates");
 }
 
 export async function closePairing(): Promise<StatusDto> {

@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "pastepigeon"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-core"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "base64 0.22.1",
  "blake3",

@@ -20,7 +20,7 @@ This document is the normative description of how two PastePigeon devices pair a
 **Non-goals for v1**
 
 - Images and rich clipboard formats (planned for later protocol versions).
-- Multi-hop relay, NAT traversal, store-and-forward servers. v1 runs directly over TCP on a LAN or reachable VPN.
+- Multi-hop relay, NAT traversal, store-and-forward servers. v1 runs directly over TCP. The address may be a LAN/VPN address or a user-supplied reachable hostname/public address (for example Tailscale/ZeroTier/WireGuard, port-forwarded public IP, or DDNS) when the user has made that path reachable; PastePigeon does not provide rendezvous/NAT traversal/relay.
 - mDNS/service-record discovery and cross-subnet discovery. A lightweight UDP broadcast probe/announce hint is implemented instead (§13); otherwise users supply the host address via the pairing link or the devices list.
 - Group/mesh sessions. Every session is strictly pairwise.
 - Hiding traffic metadata (IP addresses, timing, message sizes, and the fact that two devices talk) from the local network.
@@ -52,13 +52,13 @@ This document is the normative description of how two PastePigeon devices pair a
 A host opens a **pairing window** (one-time offer) and shows a QR code plus the equivalent link:
 
 ```text
-pastepigeon://pair?v=1&host=<ip:port>&token=<token>&name=<name>&pk=<host-static-public-key>
+pastepigeon://pair?v=1&host=<host:port>&token=<token>&name=<name>&pk=<host-static-public-key>
 ```
 
 | Parameter | Encoding | Meaning |
 |---|---|---|
 | `v` | decimal | Link version, must be `1` |
-| `host` | percent-encoded `IP:port` | Address the joining device connects to (IPv6 in `[..]:port` form) |
+| `host` | percent-encoded `host:port` | Reachable address the joining device connects to (LAN IP, VPN/overlay address, or a user-supplied public/DDNS hostname; IPv6 in `[..]:port` form) |
 | `token` | percent-encoded base64url (no padding) | 16 random bytes, single-use, valid only while the window is open |
 | `name` | percent-encoded UTF-8 | Host display name shown during pairing (1–64 chars, control characters stripped) |
 | `pk` | percent-encoded base64url (no padding) | Host static X25519 public key, 32 bytes |

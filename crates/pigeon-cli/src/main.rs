@@ -25,9 +25,10 @@ use pigeon_core::identity::{Identity, Platform};
 use pigeon_core::model::ContentKind;
 use pigeon_core::protocol::AckStatus;
 use pigeon_core::{
-    accept_connection, connect_to_host, connect_trusted, now_ms, AuthPrompt, ClipboardItem,
-    FileOffer, FileReceiver, OutgoingFile, PairingOffer, PairingUri, RemoteOutcome, Result,
-    Session, SyncEngine, SyncPolicy, TrustStore, TrustedDevice, WireMessage, PROTOCOL_VERSION,
+    accept_connection, connect_to_host, connect_trusted_host, normalize_host_port, now_ms,
+    AuthPrompt, ClipboardItem, FileOffer, FileReceiver, OutgoingFile, PairingOffer, PairingUri,
+    RemoteOutcome, Result, Session, SyncEngine, SyncPolicy, TrustStore, TrustedDevice, WireMessage,
+    PROTOCOL_VERSION,
 };
 
 const DEFAULT_BIND: &str = "0.0.0.0:47823";
@@ -817,6 +818,7 @@ fn cmd_host(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
             "max-sessions",
             "discovery-port",
             "save-dir",
+            "advertise",
         ],
     )?;
     if args.has("help") {
@@ -827,6 +829,9 @@ USAGE: pigeon host [options]
   --bind <addr>         Listen address (default {DEFAULT_BIND})
   --name <name>         Override this device's display name
   --pair                Open a one-time pairing window and print a pastepigeon:// URI
+  --advertise <host:port>
+                        Address to put in the pairing link when it differs from the
+                        LAN IP: a VPN/Tailscale IP or a DDNS hostname (requires --pair)
   --ttl <seconds>       Pairing window lifetime (default {DEFAULT_PAIR_TTL_SECS})
   --yes                 Approve pairing codes automatically (testing / demos only)
   --send <text>         Send this text to the connected device right after admission
@@ -917,9 +922,17 @@ USAGE: pigeon host [options]
         None
     };
 
+    let advertise_override = args.value("advertise");
+    if advertise_override.is_some() && !args.has("pair") {
+        return Err("--advertise requires --pair".into());
+    }
     let mut offer = if args.has("pair") {
-        let offer = PairingOffer::new(&state.identity, advertise, ttl_secs * 1000, now_ms())
-            .map_err(|e| e.to_string())?;
+        let offer = match advertise_override {
+            Some(host) => PairingOffer::with_host(&state.identity, host, ttl_secs * 1000, now_ms())
+                .map_err(|e| format!("invalid --advertise address: {e}"))?,
+            None => PairingOffer::new(&state.identity, advertise, ttl_secs * 1000, now_ms())
+                .map_err(|e| e.to_string())?,
+        };
         let uri = offer.uri().map_err(|e| e.to_string())?.to_uri();
         println!("PAIRING_URI={uri}");
         Some(offer)
@@ -1119,12 +1132,13 @@ fn discover_peer(
     ))
 }
 
-/// Resolve the target host address and device id from an explicit `IP:port`
-/// positional or from a LAN discovery probe (`--discover`).
+/// Resolve the target host address and device id from an explicit
+/// `host:port` positional (IP literal or DNS hostname) or from a LAN
+/// discovery probe (`--discover`).
 fn resolve_send_target(
     args: &Args,
     state: &State,
-) -> std::result::Result<(SocketAddr, String), String> {
+) -> std::result::Result<(String, String), String> {
     let discover = args.has("discover");
     match (args.positionals.first(), discover) {
         (Some(_), true) => Err("give either a host address or --discover, not both".into()),
@@ -1132,8 +1146,10 @@ fn resolve_send_target(
             Err("usage: <host-address> --device <id> (or --discover --device <id>)".into())
         }
         (Some(addr_text), false) => {
-            let addr: SocketAddr = addr_text.parse().map_err(|_| {
-                "host address must be IP:port (for example 192.168.1.20:47823)".to_string()
+            let addr = normalize_host_port(addr_text).map_err(|e| {
+                format!(
+                    "host address must be hostname:port or IP:port (for example 192.168.1.20:47823 or my-pc.tailnet.ts.net:47823): {e}"
+                )
             })?;
             let Some(prefix) = args.value("device") else {
                 return Err(
@@ -1163,7 +1179,7 @@ fn resolve_send_target(
                 "DISCOVERED device_id={} addr={} name={:?}",
                 peer.device_id, peer.addr, peer.name
             );
-            Ok((peer.addr, host_id))
+            Ok((peer.addr.to_string(), host_id))
         }
     }
 }
@@ -1178,6 +1194,8 @@ USAGE:
     pigeon send --discover --device <device-id-or-prefix> --text <text> [options]
 
 The host must be running `pigeon host` and must already trust this device.
+<host-address> is host:port — a LAN IP, a VPN/Tailscale IP like 100.x.y.z:47823,
+or a DNS/DDNS hostname that reaches the host from another network.
   --text <text>          Clipboard text to send (required)
   --device <id>          Host device id or unique prefix (required)
   --discover             Find the host on the local network instead of using an address
@@ -1193,7 +1211,7 @@ The host must be running `pigeon host` and must already trust this device.
     let mut state = State::load(dir)?;
     let (addr, host_id) = resolve_send_target(&args, &state)?;
 
-    let mut active = connect_trusted(addr, &host_id, &state.identity, &state.trust, now_ms())
+    let mut active = connect_trusted_host(&addr, &host_id, &state.identity, &state.trust, now_ms())
         .map_err(|e| format!("trusted connect failed: {e}"))?;
     announce_session(&active);
     let sent_id = send_item(&mut active.session, &mut state, text).map_err(|e| e.to_string())?;
@@ -1220,6 +1238,7 @@ USAGE:
 
 Sends one regular file (up to 50 MiB) over the encrypted session. The receiver
 must support file_transfer_v1 and allow files from this device.
+<host-address> is host:port — a LAN IP, a VPN/Tailscale IP, or a DNS/DDNS hostname.
   --file <path>          Local file to send (required)
   --device <id>          Host device id or unique prefix (required)
   --discover             Find the host on the local network instead of using an address
@@ -1238,7 +1257,7 @@ must support file_transfer_v1 and allow files from this device.
         OutgoingFile::open(&file_path).map_err(|e| format!("cannot send file: {e}"))?;
     let offer = outgoing.offer().clone();
 
-    let mut active = connect_trusted(addr, &host_id, &state.identity, &state.trust, now_ms())
+    let mut active = connect_trusted_host(&addr, &host_id, &state.identity, &state.trust, now_ms())
         .map_err(|e| format!("trusted connect failed: {e}"))?;
     announce_session(&active);
     let outcome = if !active.supports_file_transfer() {
