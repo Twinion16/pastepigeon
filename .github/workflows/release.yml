@@ -143,6 +143,11 @@ jobs:
 
             - End-to-end encrypted clipboard text sync over your local network using Noise XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) with one-time QR/link pairing and 6-digit SAS approval on both devices.
             - Windows tray app: real Windows clipboard capture, searchable history (pins, favourites, collections, retention), per-device permissions, quick send, pause sync, auto-reconnect to remembered trusted devices and automatic LAN discovery of trusted devices.
+            - **New in alpha.5 — refreshed Windows UI**: modular React frontend with a plain-CSS design system, light/dark/system theme switcher, stat cards, pill filters, accessible switches, refreshed sidebar, toasts, empty states and a pairing modal. Public 21st.dev community pages were used as visual inspiration; everything is implemented natively with no added UI framework.
+            - **Command palette (`Ctrl+K`)**: navigate views, pause/resume sync, open the received folder, switch theme, or search clipboard history and press `Enter` to copy a clip.
+            - **Drag & drop file sending**: drag files from Explorer onto the window; an overlay lists connected devices that accept files — drop onto a device chip to send. Only the first dropped file is offered (one file per transfer).
+            - **Live transfer progress**: real backend `transfer-progress` events drive a floating Transfers dock and per-device progress bars (`offering` → `transferring` → `verifying` → `done` / `failed` / `declined`).
+            - **Send from history & received files list**: re-send any existing history entry to connected devices without duplicating it, and browse verified files in the received folder from Settings (new `send_history_item` and `list_received_files` commands).
             - "Start with Windows" toggle in Settings: writes the per-user Run entry (`"<exe>" --hidden`) so PastePigeon starts hidden in the tray at sign-in; no administrator rights needed.
             - LAN discovery (UDP broadcast probe/announce on port 47824, opt-out in Settings): announcements are unauthenticated hints only — they carry the device id, display name and listen port, never clipboard data. Connections always use the pinned-key Noise XX handshake, so a spoofed announcement cannot create an unauthenticated session.
             - End-to-end encrypted file transfer (`file_transfer_v1`): send a file (up to 50 MiB) from a connected device's card in the app or with `pigeon send-file`; the receiver saves it into its `received` folder (Settings → Open received folder) only after the size and BLAKE3 checksum match and the filename is sanitised. Receiving is gated by the per-device "File transfer" permission; files are never added to clipboard history or logs. Not resumable, no directories, one file at a time.
@@ -153,7 +158,8 @@ jobs:
             ## Known limitations
 
             - LAN/VPN only; LAN discovery is a broadcast hint on the local subnet (no mDNS or cross-subnet discovery); no NAT traversal, relay or offline delivery.
-            - Clipboard sync is text only (no images yet). File transfer is single-file, one transfer at a time per direction, capped at 50 MiB, without resume, and received files are stored unencrypted on disk.
+            - Clipboard sync is text only (no images yet). File transfer is single-file, one transfer at a time per direction, capped at 50 MiB, without resume, and received files are stored unencrypted on disk. Drag & drop offers only the first dropped file; folders are rejected.
+            - The appearance preference is stored in the webview's `localStorage`, not in `settings.json`.
             - Identity, trust store, history and received files live under `%APPDATA%\com.pastepigeon.desktop` (protected by your Windows account, not app-level encryption). Use full-disk encryption.
             - Sensitive-content detection is a best-effort heuristic, not a guarantee.
             - Unsigned binaries: Windows SmartScreen may warn you.
