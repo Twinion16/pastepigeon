@@ -362,13 +362,9 @@ def cdp_page_websocket(port: int, timeout: float = 20.0) -> MiniWs:
     raise AssertionError(f"no DevTools page target appeared on port {port}")
 
 
-def cdp_invoke(ws: MiniWs, command: str, args_json: str) -> str:
-    """Run `window.__TAURI__.core.invoke` in the real webview and return the
-    resolved string ('OK' or 'ERR:<reason>')."""
-    expression = (
-        f"window.__TAURI__.core.invoke('{command}', {args_json})"
-        ".then(() => 'OK', (e) => 'ERR:' + String(e))"
-    )
+def cdp_evaluate(ws: MiniWs, expression: str) -> object:
+    """Evaluate a (promise-returning) JS expression in the real webview and
+    return its JSON value."""
     ws.send_text(json.dumps({
         "id": 1,
         "method": "Runtime.evaluate",
@@ -383,10 +379,20 @@ def cdp_invoke(ws: MiniWs, command: str, args_json: str) -> str:
             result = payload.get("result", {})
             if result.get("exceptionDetails"):
                 raise AssertionError(
-                    f"invoke threw: {json.dumps(result['exceptionDetails'])}"
+                    f"webview evaluate threw: {json.dumps(result['exceptionDetails'])}"
                 )
-            return str(result.get("result", {}).get("value"))
+            return result.get("result", {}).get("value")
     raise AssertionError("DevTools never answered the evaluate")
+
+
+def cdp_invoke(ws: MiniWs, command: str, args_json: str) -> str:
+    """Run `window.__TAURI__.core.invoke` in the real webview and return the
+    resolved string ('OK' or 'ERR:<reason>')."""
+    expression = (
+        f"window.__TAURI__.core.invoke('{command}', {args_json})"
+        ".then(() => 'OK', (e) => 'ERR:' + String(e))"
+    )
+    return str(cdp_evaluate(ws, expression))
 
 
 def visible_window_count(pid: int) -> int:
@@ -889,13 +895,150 @@ def main() -> int:
                 json.dumps({"deviceId": cli_id, "path": str(out_path)}),
             )
             assert outcome == "OK", f"send_file command failed in the webview: {outcome}"
+            wait_for_collected_line(host_lines, r"^FILE_SAVED", timeout=30)
+            assert "FILE_FAILED" not in "\n".join(host_lines.lines), "\n".join(host_lines.lines)
+            received = cli_recv / "app-report.bin"
+            assert received.read_bytes() == out_data, "CLI received different bytes"
+            print(
+                "[ok] app -> CLI: file sent from the real app UI command and verified by the CLI host"
+            )
+
+            # ---- 14. New UI-facing commands through the live webview:
+            # `list_received_files` reports the verified file from phase 11,
+            # and `send_history_item` re-sends an existing history entry to
+            # the connected CLI host without adding a new history entry.
+            received_json = cdp_evaluate(
+                ws,
+                "window.__TAURI__.core.invoke('list_received_files')"
+                ".then((files) => JSON.stringify(files))",
+            )
+            received_files = json.loads(str(received_json))
+            photo = next((f for f in received_files if f.get("name") == "photo.bin"), None)
+            assert photo is not None, f"list_received_files missed photo.bin: {received_files}"
+            assert photo.get("size") == len(big_data), f"wrong size reported: {photo}"
+            assert isinstance(photo.get("modified_at_ms"), int), photo
+            assert all(not f["name"].endswith(".part") for f in received_files), received_files
+            print("[ok] list_received_files reports the verified photo.bin and hides partials")
+
+            # Pick the entry copied locally on the app in phase 4: a peer only
+            # accepts items whose origin is the authenticated sender, so a
+            # remote-originated entry would rightly be rejected by the CLI.
+            history_json = cdp_evaluate(
+                ws,
+                "window.__TAURI__.core.invoke('get_history')"
+                ".then((items) => JSON.stringify(items.map((i) => ({"
+                "id: i.id, text: i.text, source: i.source}))))",
+            )
+            history_items = json.loads(str(history_json))
+            target = next(
+                (
+                    i
+                    for i in history_items
+                    if i.get("source") == "local" and "local-copy-" in i["text"]
+                ),
+                None,
+            )
+            assert target is not None, f"no locally-originated history entry: {history_items}"
+            before_count = len(history_items)
+            outcome = cdp_invoke(ws, "send_history_item", json.dumps({"id": target["id"]}))
+            assert outcome == "OK", f"send_history_item failed in the webview: {outcome}"
+            snippet = target["text"].splitlines()[0][:80]
+            wait_for_collected_line(
+                host_lines, rf"^\[clipboard\] {re.escape(snippet)}", timeout=20
+            )
+            after_count = cdp_evaluate(
+                ws,
+                "window.__TAURI__.core.invoke('get_history')"
+                ".then((items) => JSON.stringify(items.length))",
+            )
+            assert int(str(after_count)) == before_count, (
+                f"send_history_item changed history count: {before_count} -> {after_count}"
+            )
+            print("[ok] send_history_item re-sent an existing history entry without adding one")
+
+            # ---- 15. The embedded React UI renders the refreshed workspace and
+            # its new interactions work in the real webview: stat cards,
+            # command palette (Ctrl+K trigger), view navigation, received-files
+            # list and the light/dark theme switch.
+            ui_json = cdp_evaluate(
+                ws,
+                """(async () => {
+                    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                    const out = {};
+                    out.title = (document.querySelector('.page-head h1') || {}).textContent || '';
+                    out.stats = document.querySelectorAll('.stat-card').length;
+                    out.hasCmdTrigger = !!document.querySelector('.cmd-trigger');
+                    document.querySelector('.cmd-trigger').click();
+                    await sleep(250);
+                    out.paletteOpen = !!document.querySelector('.palette');
+                    out.paletteItems = document.querySelectorAll('.palette-item').length;
+                    out.paletteGroups = Array.from(
+                        document.querySelectorAll('.palette-group-label')
+                    ).map((el) => el.textContent);
+                    const input = document.querySelector('.palette-input-row input');
+                    if (input) {
+                        input.dispatchEvent(
+                            new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })
+                        );
+                    }
+                    await sleep(250);
+                    out.paletteClosed = !document.querySelector('.palette');
+                    const navButtons = Array.from(document.querySelectorAll('.nav-item'));
+                    const devicesNav = navButtons.find(
+                        (b) => (b.textContent || '').includes('Devices')
+                    );
+                    if (devicesNav) devicesNav.click();
+                    await sleep(300);
+                    out.devicesHeading =
+                        (document.querySelector('.page-head h1') || {}).textContent || '';
+                    out.deviceCards = document.querySelectorAll('.device-card').length;
+                    out.hasDropzone = !!document.querySelector('.dropzone');
+                    const settingsNav = navButtons.find(
+                        (b) => (b.textContent || '').includes('Settings')
+                    );
+                    if (settingsNav) settingsNav.click();
+                    await sleep(300);
+                    out.settingsHeading =
+                        (document.querySelector('.page-head h1') || {}).textContent || '';
+                    let rows = [];
+                    for (let i = 0; i < 25; i++) {
+                        rows = Array.from(document.querySelectorAll('.file-row strong'))
+                            .map((el) => el.textContent);
+                        if (rows.length) break;
+                        await sleep(100);
+                    }
+                    out.receivedRows = rows;
+                    const themeCards = Array.from(document.querySelectorAll('.theme-card'));
+                    out.themeCards = themeCards.length;
+                    if (themeCards[2]) themeCards[2].click();
+                    await sleep(200);
+                    out.darkApplied = document.documentElement.dataset.theme === 'dark';
+                    out.darkStored = localStorage.getItem('pigeon-theme');
+                    if (themeCards[0]) themeCards[0].click();
+                    await sleep(200);
+                    out.systemRestored = !document.documentElement.dataset.theme;
+                    return JSON.stringify(out);
+                })()""",
+            )
+            ui = json.loads(str(ui_json))
+            assert ui["title"] == "Clipboard", ui
+            assert ui["stats"] == 4, ui
+            assert ui["hasCmdTrigger"], ui
+            assert ui["paletteOpen"] and ui["paletteItems"] >= 5, ui
+            assert "Navigate" in ui["paletteGroups"], ui
+            assert ui["paletteClosed"], ui
+            assert ui["devicesHeading"] == "Devices", ui
+            assert ui["deviceCards"] >= 1 and ui["hasDropzone"], ui
+            assert ui["settingsHeading"] == "Settings", ui
+            assert "photo.bin" in ui["receivedRows"], ui
+            assert ui["themeCards"] == 3, ui
+            assert ui["darkApplied"] and ui["darkStored"] == "dark", ui
+            assert ui["systemRestored"], ui
+            print(
+                "[ok] UI: command palette, navigation, received-files list and theme switch work"
+            )
         finally:
             ws.close()
-        wait_for_collected_line(host_lines, r"^FILE_SAVED", timeout=30)
-        assert "FILE_FAILED" not in "\n".join(host_lines.lines), "\n".join(host_lines.lines)
-        received = cli_recv / "app-report.bin"
-        assert received.read_bytes() == out_data, "CLI received different bytes"
-        print("[ok] app -> CLI: file sent from the real app UI command and verified by the CLI host")
 
         stop_app(app_proc)
         app_proc = None
