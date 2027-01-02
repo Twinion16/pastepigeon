@@ -45,8 +45,8 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
     };
 
     use super::RUN_KEY;
@@ -67,7 +67,10 @@ mod imp {
             .collect()
     }
 
-    fn open_run_key(access: u32) -> Result<HKEY, String> {
+    /// Opens the per-user Run key. Returns `Ok(None)` when the key itself does
+    /// not exist yet (fresh user profiles and CI runners), which callers treat
+    /// as "no startup value".
+    fn open_run_key(access: u32) -> Result<Option<HKEY>, String> {
         let mut key: HKEY = ptr::null_mut();
         let status = unsafe {
             RegOpenKeyExW(
@@ -79,7 +82,9 @@ mod imp {
             )
         };
         if status == ERROR_SUCCESS {
-            Ok(key)
+            Ok(Some(key))
+        } else if status == ERROR_FILE_NOT_FOUND {
+            Ok(None)
         } else {
             Err(format!(
                 "cannot open HKCU\\{RUN_KEY} (Windows error {status})"
@@ -98,7 +103,10 @@ mod imp {
     }
 
     pub fn read_run_value(name: &str) -> Result<Option<String>, String> {
-        let key = KeyGuard(open_run_key(KEY_QUERY_VALUE)?);
+        let Some(key) = open_run_key(KEY_QUERY_VALUE)? else {
+            return Ok(None);
+        };
+        let key = KeyGuard(key);
         let name_w = wide(name);
         let mut data_type: u32 = 0;
         let mut size: u32 = 0;
@@ -153,7 +161,16 @@ mod imp {
     }
 
     pub fn write_run_value(name: &str, command: &str) -> Result<(), String> {
-        let key = KeyGuard(open_run_key(KEY_SET_VALUE)?);
+        // `RegCreateKeyW` opens the Run key or creates it when missing (fresh
+        // user profiles / CI runners) with full access to the per-user key.
+        let mut key: HKEY = ptr::null_mut();
+        let status = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), &mut key) };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "cannot create HKCU\\{RUN_KEY} (Windows error {status})"
+            ));
+        }
+        let key = KeyGuard(key);
         let name_w = wide(name);
         let data: Vec<u16> = OsStr::new(command)
             .encode_wide()
@@ -183,7 +200,11 @@ mod imp {
     }
 
     pub fn delete_run_value(name: &str) -> Result<(), String> {
-        let key = KeyGuard(open_run_key(KEY_SET_VALUE)?);
+        // Nothing to remove when the Run key does not exist at all.
+        let Some(key) = open_run_key(KEY_SET_VALUE)? else {
+            return Ok(());
+        };
+        let key = KeyGuard(key);
         let name_w = wide(name);
         let status = unsafe { RegDeleteValueW(key.0, name_w.as_ptr()) };
         if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
