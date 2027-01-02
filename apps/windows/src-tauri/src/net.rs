@@ -20,7 +20,7 @@ use pigeon_core::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::dto::{PairingRequestEvent, ToastEvent};
+use crate::dto::{PairingRequestEvent, ToastEvent, TransferProgressEvent};
 use crate::state::{AppState, LockExt, SessionCmd, SessionHandle};
 
 /// Maximum simultaneous inbound handshakes; excess connections are dropped.
@@ -274,6 +274,7 @@ struct OutgoingTransfer {
     phase: SendPhase,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendPhase {
     /// Offer sent, waiting for `file_response`.
     AwaitingAccept,
@@ -281,6 +282,34 @@ enum SendPhase {
     Streaming,
     /// `file_complete` sent, waiting for the receiver's `file_result`.
     AwaitingResult,
+}
+
+/// Emit a progress snapshot for an outgoing or incoming file transfer.
+#[allow(clippy::too_many_arguments)]
+fn emit_transfer(
+    app: &AppHandle,
+    peer_id: &str,
+    peer_name: &str,
+    direction: &'static str,
+    transfer_id: &str,
+    file_name: &str,
+    bytes_done: u64,
+    bytes_total: u64,
+    phase: &'static str,
+) {
+    let _ = app.emit(
+        "transfer-progress",
+        TransferProgressEvent {
+            peer_id: peer_id.to_string(),
+            peer_name: peer_name.to_string(),
+            direction,
+            transfer_id: transfer_id.to_string(),
+            file_name: display_name(file_name, 96),
+            bytes_done,
+            bytes_total,
+            phase,
+        },
+    );
 }
 
 fn session_loop(
@@ -300,6 +329,8 @@ fn session_loop(
     let mut receiver = FileReceiver::new(state.paths.received_dir());
     // At most one outgoing file per session while its offer is pending.
     let mut outgoing: Option<OutgoingTransfer> = None;
+    // Throttle clock for incoming `transfer-progress` events.
+    let mut last_progress = Instant::now();
 
     'outer: loop {
         loop {
@@ -319,15 +350,40 @@ fn session_loop(
                         );
                         continue;
                     }
+                    let offer = file.offer().clone();
                     match session.send(&file.offer_message()) {
                         Ok(()) => {
+                            emit_transfer(
+                                &app,
+                                &peer_id,
+                                &peer_name,
+                                "send",
+                                &offer.transfer_id,
+                                &offer.name,
+                                0,
+                                offer.size,
+                                "offering",
+                            );
                             outgoing = Some(OutgoingTransfer {
                                 file,
                                 phase: SendPhase::AwaitingAccept,
                             });
                             let _ = app.emit("refresh", ());
                         }
-                        Err(_) => break 'outer,
+                        Err(_) => {
+                            emit_transfer(
+                                &app,
+                                &peer_id,
+                                &peer_name,
+                                "send",
+                                &offer.transfer_id,
+                                &offer.name,
+                                0,
+                                offer.size,
+                                "failed",
+                            );
+                            break 'outer;
+                        }
                     }
                 }
                 Ok(SessionCmd::Close) => {
@@ -374,7 +430,25 @@ fn session_loop(
                         }
                     }
                 }
+                let offer = transfer.file.offer().clone();
+                let done = transfer.file.bytes_sent();
+                let phase = if matches!(transfer.phase, SendPhase::AwaitingResult) {
+                    "verifying"
+                } else {
+                    "transferring"
+                };
                 if let Some(error) = failure {
+                    emit_transfer(
+                        &app,
+                        &peer_id,
+                        &peer_name,
+                        "send",
+                        &offer.transfer_id,
+                        &offer.name,
+                        done,
+                        offer.size,
+                        "failed",
+                    );
                     outgoing = None;
                     sending.store(false, Ordering::SeqCst);
                     eprintln!("pastepigeon: sending file to {peer_name} failed: {error}");
@@ -386,6 +460,17 @@ fn session_loop(
                     let _ = app.emit("refresh", ());
                     break 'outer;
                 }
+                emit_transfer(
+                    &app,
+                    &peer_id,
+                    &peer_name,
+                    "send",
+                    &offer.transfer_id,
+                    &offer.name,
+                    done,
+                    offer.size,
+                    phase,
+                );
             }
         }
 
@@ -401,6 +486,7 @@ fn session_loop(
                     &mut receiver,
                     &mut outgoing,
                     &sending,
+                    &mut last_progress,
                 ) == ControlFlow::Break(())
                 {
                     break 'outer;
@@ -412,8 +498,36 @@ fn session_loop(
     }
 
     // Drop any half-written incoming file and release the sending slot.
+    let interrupted_receive = receiver
+        .active_progress()
+        .map(|(id, name, received, size)| (id.to_string(), name.to_string(), received, size));
+    if let Some((transfer_id, name, received, size)) = interrupted_receive {
+        emit_transfer(
+            &app,
+            &peer_id,
+            &peer_name,
+            "receive",
+            &transfer_id,
+            &name,
+            received,
+            size,
+            "failed",
+        );
+    }
     receiver.cancel_active();
-    if outgoing.take().is_some() {
+    if let Some(transfer) = outgoing.take() {
+        let offer = transfer.file.offer();
+        emit_transfer(
+            &app,
+            &peer_id,
+            &peer_name,
+            "send",
+            &offer.transfer_id,
+            &offer.name,
+            transfer.file.bytes_sent(),
+            offer.size,
+            "failed",
+        );
         sending.store(false, Ordering::SeqCst);
         emit_toast(
             &app,
@@ -437,6 +551,7 @@ fn handle_peer_message(
     receiver: &mut FileReceiver,
     outgoing: &mut Option<OutgoingTransfer>,
     sending: &AtomicBool,
+    last_progress: &mut Instant,
 ) -> ControlFlow<()> {
     let state = app.state::<AppState>();
     match message {
@@ -630,6 +745,19 @@ fn handle_peer_message(
                             display_name(&offer.name, 96)
                         ),
                     );
+                    if let Some((id, name, received, size)) = receiver.active_progress() {
+                        emit_transfer(
+                            app,
+                            peer_id,
+                            peer_name,
+                            "receive",
+                            id,
+                            name,
+                            received,
+                            size,
+                            "transferring",
+                        );
+                    }
                 }
                 WireMessage::FileResponse {
                     accepted: false,
@@ -663,7 +791,23 @@ fn handle_peer_message(
             index,
             data,
         } => {
+            let before = receiver
+                .active_progress()
+                .map(|(id, name, received, size)| (id.to_string(), name.to_string(), received, size));
             if let Some(abort) = receiver.handle_chunk(&transfer_id, index, &data) {
+                if let Some((id, name, received, size)) = &before {
+                    emit_transfer(
+                        app,
+                        peer_id,
+                        peer_name,
+                        "receive",
+                        id,
+                        name,
+                        *received,
+                        *size,
+                        "failed",
+                    );
+                }
                 if let WireMessage::FileResult {
                     ok: false, reason, ..
                 } = &abort
@@ -683,10 +827,41 @@ fn handle_peer_message(
                     return ControlFlow::Break(());
                 }
                 let _ = app.emit("refresh", ());
+            } else if let Some((id, name, received, size)) = receiver.active_progress() {
+                if received == size || last_progress.elapsed() >= Duration::from_millis(80) {
+                    *last_progress = Instant::now();
+                    emit_transfer(
+                        app,
+                        peer_id,
+                        peer_name,
+                        "receive",
+                        id,
+                        name,
+                        received,
+                        size,
+                        "transferring",
+                    );
+                }
             }
             ControlFlow::Continue(())
         }
         WireMessage::FileComplete { transfer_id } => {
+            let before = receiver
+                .active_progress()
+                .map(|(id, name, received, size)| (id.to_string(), name.to_string(), received, size));
+            if let Some((id, name, _, size)) = &before {
+                emit_transfer(
+                    app,
+                    peer_id,
+                    peer_name,
+                    "receive",
+                    id,
+                    name,
+                    *size,
+                    *size,
+                    "verifying",
+                );
+            }
             let (result, saved) = receiver.handle_complete(&transfer_id);
             match &saved {
                 Some(path) => {
@@ -694,6 +869,19 @@ fn handle_peer_message(
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    if let Some((id, name, _, size)) = &before {
+                        emit_transfer(
+                            app,
+                            peer_id,
+                            peer_name,
+                            "receive",
+                            id,
+                            if saved_name.is_empty() { name } else { &saved_name },
+                            *size,
+                            *size,
+                            "done",
+                        );
+                    }
                     emit_toast(
                         app,
                         "success",
@@ -704,6 +892,19 @@ fn handle_peer_message(
                     );
                 }
                 None => {
+                    if let Some((id, name, _, size)) = &before {
+                        emit_transfer(
+                            app,
+                            peer_id,
+                            peer_name,
+                            "receive",
+                            id,
+                            name,
+                            *size,
+                            *size,
+                            "failed",
+                        );
+                    }
                     if let WireMessage::FileResult {
                         ok: false, reason, ..
                     } = &result
@@ -744,7 +945,20 @@ fn handle_peer_message(
                 .map(|transfer| display_name(&transfer.file.offer().name, 96))
                 .unwrap_or_else(|| "file".into());
             if !accepted {
-                *outgoing = None;
+                if let Some(transfer) = outgoing.take() {
+                    let offer = transfer.file.offer();
+                    emit_transfer(
+                        app,
+                        peer_id,
+                        peer_name,
+                        "send",
+                        &offer.transfer_id,
+                        &offer.name,
+                        0,
+                        offer.size,
+                        "declined",
+                    );
+                }
                 sending.store(false, Ordering::SeqCst);
                 let why = reason
                     .as_deref()
@@ -760,6 +974,18 @@ fn handle_peer_message(
             // in bounded batches and finishes with `file_complete`.
             if let Some(transfer) = outgoing.as_mut() {
                 transfer.phase = SendPhase::Streaming;
+                let offer = transfer.file.offer();
+                emit_transfer(
+                    app,
+                    peer_id,
+                    peer_name,
+                    "send",
+                    &offer.transfer_id,
+                    &offer.name,
+                    0,
+                    offer.size,
+                    "transferring",
+                );
             }
             emit_toast(app, "info", &format!("Sending {name} to {peer_name}…"));
             let _ = app.emit("refresh", ());
@@ -780,6 +1006,34 @@ fn handle_peer_message(
             }
             let transfer = outgoing.take();
             sending.store(false, Ordering::SeqCst);
+            if let Some(transfer) = &transfer {
+                let offer = transfer.file.offer();
+                if ok {
+                    emit_transfer(
+                        app,
+                        peer_id,
+                        peer_name,
+                        "send",
+                        &offer.transfer_id,
+                        &offer.name,
+                        offer.size,
+                        offer.size,
+                        "done",
+                    );
+                } else {
+                    emit_transfer(
+                        app,
+                        peer_id,
+                        peer_name,
+                        "send",
+                        &offer.transfer_id,
+                        &offer.name,
+                        transfer.file.bytes_sent(),
+                        offer.size,
+                        "failed",
+                    );
+                }
+            }
             let name = transfer
                 .as_ref()
                 .map(|transfer| display_name(&transfer.file.offer().name, 96))

@@ -159,3 +159,30 @@ pub struct ToastEvent {
     pub kind: &'static str,
     pub message: String,
 }
+
+/// Emitted while a file offer is pending or chunks are flowing, so the UI can
+/// draw a live progress bar. Carries only the display name, byte counts and
+/// phase — never file contents, paths or the temporary file name.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProgressEvent {
+    pub peer_id: String,
+    pub peer_name: String,
+    /// `"send"` or `"receive"`.
+    pub direction: &'static str,
+    pub transfer_id: String,
+    pub file_name: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// `"offering"`, `"transferring"`, `"verifying"`, `"done"`, `"failed"` or
+    /// `"declined"`.
+    pub phase: &'static str,
+}
+
+/// One file in the received folder, shown in Settings so people can see what
+/// arrived without leaving the app.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReceivedFileDto {
+    pub name: String,
+    pub size: u64,
+    pub modified_at_ms: u64,
+}

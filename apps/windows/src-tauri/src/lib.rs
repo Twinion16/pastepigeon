@@ -71,6 +71,8 @@ pub fn run() {
             commands::update_permissions,
             commands::send_text,
             commands::send_file,
+            commands::send_history_item,
+            commands::list_received_files,
             commands::open_received_folder,
             commands::connect_trusted_device,
         ])

@@ -12,7 +12,7 @@ use pigeon_core::transfer::{OutgoingFile, MAX_FILE_BYTES};
 use pigeon_core::{now_ms, DevicePermissions, PairingOffer};
 use tauri::{AppHandle, Emitter, State};
 
-use crate::dto::{HistoryDto, StatusDto};
+use crate::dto::{HistoryDto, ReceivedFileDto, StatusDto};
 use crate::net;
 use crate::state::{
     build_status, cancel_pending_pairing, ActiveOffer, AppState, LockExt, SessionCmd,
@@ -375,6 +375,76 @@ pub fn send_file(
     Ok(())
 }
 
+/// Send an existing history item to every connected, trusted device with
+/// clipboard sync enabled. Unlike `send_text` this does not add a new history
+/// entry (the item is already there) and works for pinned favourites too.
+/// Returns how many live sessions were queued (0 when nobody is connected).
+#[tauri::command]
+pub fn send_history_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<usize, String> {
+    let item = {
+        let engine = state.engine.lock_ok();
+        engine.history().get(&id).map(|entry| entry.item.clone())
+    };
+    let Some(item) = item else {
+        return Err("That history item no longer exists.".to_string());
+    };
+    let queued = net::broadcast_item(&app, &item);
+    if queued > 0 {
+        let _ = app.emit("refresh", ());
+    }
+    Ok(queued)
+}
+
+/// List the verified files sitting in the received folder (newest first,
+/// temporary `.part` files and dotfiles excluded, capped at 50 entries).
+#[tauri::command]
+pub fn list_received_files(state: State<'_, AppState>) -> Result<Vec<ReceivedFileDto>, String> {
+    Ok(list_received_in(&state.paths.received_dir()))
+}
+
+/// Read a directory of received files. Kept free of Tauri types so it can be
+/// unit-tested with ordinary temporary folders.
+pub fn list_received_in(dir: &std::path::Path) -> Vec<ReceivedFileDto> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<ReceivedFileDto> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.ends_with(".part") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified_at_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        files.push(ReceivedFileDto {
+            name,
+            size: metadata.len(),
+            modified_at_ms,
+        });
+    }
+    files.sort_by(|a, b| {
+        b.modified_at_ms
+            .cmp(&a.modified_at_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    files.truncate(50);
+    files
+}
+
 /// Open the folder that receives verified incoming files in File Explorer.
 #[tauri::command]
 pub fn open_received_folder(state: State<'_, AppState>) -> Result<(), String> {
@@ -450,4 +520,55 @@ fn make_qr_svg(uri: &str) -> Result<String, String> {
         .dark_color(svg::Color("#0f172a"))
         .light_color(svg::Color("#ffffff"))
         .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_received_in;
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pastepigeon-test-{tag}-{}-{}",
+            std::process::id(),
+            pigeon_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn list_received_skips_partials_and_dotfiles_and_sorts_newest_first() {
+        let dir = scratch_dir("received");
+        std::fs::write(dir.join("older.txt"), b"one").unwrap();
+        std::fs::write(dir.join("newer.bin"), b"12345").unwrap();
+        std::fs::write(dir.join(".pastepigeon-abc.part"), b"partial").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        std::fs::write(dir.join("leftover.part"), b"x").unwrap();
+        std::fs::create_dir(dir.join("subdir")).unwrap();
+
+        // Make sure the ordering is deterministic even on coarse filesystems.
+        let base = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("older.txt"))
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("newer.bin"))
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(60))
+            .unwrap();
+
+        let files = list_received_in(&dir);
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["newer.bin", "older.txt"]);
+        assert_eq!(files[0].size, 5);
+        assert_eq!(files[1].size, 3);
+        assert!(files[0].modified_at_ms > files[1].modified_at_ms);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(list_received_in(&dir).is_empty());
+    }
 }
