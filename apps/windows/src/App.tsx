@@ -35,18 +35,6 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   settings: { title: "Settings", subtitle: "Privacy, history, appearance and this device." },
 };
 
-const THEME_KEY = "pigeon-theme";
-
-function loadTheme(): ThemePref {
-  try {
-    const saved = window.localStorage.getItem(THEME_KEY);
-    if (saved === "light" || saved === "dark" || saved === "system") return saved;
-  } catch {
-    /* localStorage can be unavailable; fall back to the system theme */
-  }
-  return "system";
-}
-
 const IDLE_DRAG: DragState = { active: false, targetId: null, count: 0 };
 
 /* -------------------------------------------------------- pairing modal */
@@ -105,7 +93,7 @@ export default function App() {
   const [fatal, setFatal] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<TransferRow[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [theme, setTheme] = useState<ThemePref>(loadTheme);
+  const [theme, setTheme] = useState<ThemePref>("system");
   const [receivedTick, setReceivedTick] = useState(0);
   const [drag, setDrag] = useState<DragState>(IDLE_DRAG);
 
@@ -133,16 +121,35 @@ export default function App() {
 
   /* ------------------------------------------------------------ theme */
 
+  // The backend `settings.json` is the single source of truth so the chosen
+  // theme survives reinstalls and is shared by every window.
+  const savedTheme = status?.settings.theme;
+  useEffect(() => {
+    if (savedTheme) setTheme(savedTheme);
+  }, [savedTheme]);
+
   useEffect(() => {
     const root = document.documentElement;
     if (theme === "system") delete root.dataset.theme;
     else root.dataset.theme = theme;
-    try {
-      window.localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      /* preference simply won't persist */
-    }
   }, [theme]);
+
+  const changeTheme = useCallback(
+    async (next: ThemePref) => {
+      const previous = theme;
+      if (next === previous) return;
+      setTheme(next);
+      try {
+        const updated = await api.setTheme(next);
+        setStatus(updated);
+        setTheme(updated.settings.theme);
+      } catch (e) {
+        setTheme(previous);
+        onError(errorText(e));
+      }
+    },
+    [theme, onError],
+  );
 
   /* -------------------------------------------------- transfer progress */
 
@@ -637,7 +644,7 @@ export default function App() {
             onError={onError}
             pushToast={pushToast}
             theme={theme}
-            onThemeChange={setTheme}
+            onThemeChange={(next) => void changeTheme(next)}
             receivedTick={receivedTick}
           />
         )}
@@ -653,7 +660,7 @@ export default function App() {
         onCopyHistory={onCopyHistory}
         onTogglePause={setPaused}
         onOpenReceived={openReceived}
-        onThemeChange={setTheme}
+        onThemeChange={(next) => void changeTheme(next)}
         onError={onError}
       />
 

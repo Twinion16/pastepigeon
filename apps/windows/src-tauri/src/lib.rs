@@ -9,6 +9,7 @@ mod clipboard;
 mod commands;
 mod dto;
 mod net;
+mod rate_limit;
 mod state;
 mod web;
 
@@ -61,6 +62,7 @@ pub fn run() {
             commands::update_profile,
             commands::set_settings,
             commands::set_sync_paused,
+            commands::set_theme,
             commands::set_auto_reconnect,
             commands::set_lan_discovery,
             commands::set_autostart,

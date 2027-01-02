@@ -8,9 +8,7 @@
 use std::thread;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
-
-use crate::state::{AppState, LockExt};
+use tauri::AppHandle;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(350);
 
@@ -21,12 +19,12 @@ pub fn spawn_watcher(app: AppHandle) {
 
 #[cfg(windows)]
 fn watcher_loop(app: AppHandle) {
-    // Prime the engine with whatever is on the clipboard right now so stale
-    // content copied before launch is not captured or broadcast.
+    // Import whatever is already on the clipboard into local history (without
+    // broadcasting it to peers). While sync is paused this only primes the
+    // engine so stale content is not captured when sync resumes.
     if let Some(text) = read_text() {
         if !text.is_empty() {
-            let state = app.state::<AppState>();
-            state.engine.lock_ok().prime_clipboard(Some(&text));
+            crate::net::import_startup_clipboard(&app, &text);
         }
     }
 
@@ -61,8 +59,8 @@ mod win {
 
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-        SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,

@@ -25,7 +25,18 @@ This launches `pastepigeon.exe` against a throwaway data directory, pairs a
      offer and nothing is written;
  12. the app itself can send a file: the real `send_file` command is invoked
      through the live webview (WebView2 remote debugging), streams the chunks
-     over the encrypted session, and a CLI host saves and verifies the file.
+     over the encrypted session, and a CLI host saves and verifies the file;
+ 13. `list_received_files` reports verified files and hides partials, and
+     `send_history_item` re-sends an existing entry without adding another;
+ 14. text already on the clipboard at startup is imported into local history
+     without being broadcast to the connected peer;
+ 15. IPC rejects unknown themes and privileged web ports, pairing exposes the
+     phone-web candidate list, Settings shows the web URLs, and the theme
+     choice persists in `settings.json` (never in `localStorage`);
+ 16. the LAN web server serves the embedded client with CSP and hardening
+     headers, `/ws` returns 403 for foreign Origin or non-local Host, and a
+     real Noise XX message 1 gets binary message 2 through the WebSocket
+     bridge.
 
 Requirements: Windows, an interactive desktop session, and built debug binaries:
     cargo build -p pigeon-cli
@@ -205,6 +216,8 @@ def write_settings(app_dir: Path, **overrides) -> None:
         "known_addrs": {},
         "lan_discovery": True,
         "discovery_port": 47824,
+        "web_enabled": False,
+        "web_port": 0,
     }
     settings.update(overrides)
     (app_dir / "settings.json").write_text(
@@ -266,27 +279,45 @@ def wait_for_collected_line(
 
 
 class MiniWs:
-    """Minimal RFC 6455 WebSocket client, just enough for one CDP session."""
+    """Minimal RFC 6455 WebSocket client for CDP and the LAN web bridge."""
 
-    def __init__(self, url: str):
+    def __init__(
+        self,
+        url: str,
+        *,
+        host_header: str | None = None,
+        origin: str | None = None,
+    ):
         assert url.startswith("ws://"), f"unexpected debugger url {url}"
         host_port, path = url[len("ws://"):].split("/", 1)
         host, port = host_port.split(":")
         key = base64.b64encode(os.urandom(16)).decode()
+        headers = [
+            f"GET /{path} HTTP/1.1",
+            f"Host: {host_header or host_port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if origin is not None:
+            headers.append(f"Origin: {origin}")
         sock = socket.create_connection((host, int(port)), timeout=10)
-        sock.sendall((
-            f"GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\n"
-            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode())
+        sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
         buffer = b""
         while b"\r\n\r\n" not in buffer:
             chunk = sock.recv(4096)
             if not chunk:
-                raise AssertionError("debugger websocket handshake failed")
+                break
             buffer += chunk
-        status = buffer.split(b"\r\n", 1)[0].decode()
-        assert "101" in status, f"debugger websocket handshake rejected: {status}"
+        status = (
+            buffer.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            if buffer
+            else "no response"
+        )
+        if "101" not in status:
+            sock.close()
+            raise AssertionError(f"websocket handshake rejected: {status}")
         self._sock = sock
         self._sock.settimeout(30.0)
         self._buffer = buffer.split(b"\r\n\r\n", 1)[1]
@@ -295,15 +326,14 @@ class MiniWs:
         while len(self._buffer) < count:
             chunk = self._sock.recv(4096)
             if not chunk:
-                raise AssertionError("debugger websocket closed")
+                raise AssertionError("websocket closed")
             self._buffer += chunk
         data, self._buffer = self._buffer[:count], self._buffer[count:]
         return data
 
-    def send_text(self, text: str) -> None:
-        payload = text.encode()
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
         mask = os.urandom(4)
-        header = bytearray([0x81])
+        header = bytearray([0x80 | opcode])
         n = len(payload)
         if n < 126:
             header.append(0x80 | n)
@@ -317,26 +347,51 @@ class MiniWs:
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         self._sock.sendall(bytes(header) + masked)
 
-    def recv_text(self) -> str:
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode())
+
+    def send_binary(self, data: bytes) -> None:
+        self._send_frame(0x2, data)
+
+    def recv_frame(self) -> tuple[int, bytes]:
         message = b""
+        message_opcode: int | None = None
         while True:
             head = self._read_exact(2)
+            fin = bool(head[0] & 0x80)
             opcode = head[0] & 0x0F
+            masked = bool(head[1] & 0x80)
             length = head[1] & 0x7F
             if length == 126:
                 length = struct.unpack(">H", self._read_exact(2))[0]
             elif length == 127:
                 length = struct.unpack(">Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
             payload = self._read_exact(length)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
             if opcode == 0x8:  # close
-                raise AssertionError("debugger websocket closed by remote")
+                raise AssertionError("websocket closed by remote")
             if opcode == 0x9:  # ping -> pong (masked)
-                mask = os.urandom(4)
-                self._sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask + payload)
+                self._send_frame(0xA, payload)
                 continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode != 0:
+                message_opcode = opcode
             message += payload
-            if head[0] & 0x80:  # FIN
-                return message.decode("utf-8", errors="replace")
+            if fin:
+                return message_opcode or 0, message
+
+    def recv_text(self) -> str:
+        opcode, payload = self.recv_frame()
+        assert opcode == 0x1, f"expected a text frame, got opcode {opcode}"
+        return payload.decode("utf-8", errors="replace")
+
+    def recv_binary(self) -> bytes:
+        opcode, payload = self.recv_frame()
+        assert opcode == 0x2, f"expected a binary frame, got opcode {opcode}"
+        return payload
 
     def close(self) -> None:
         try:
@@ -867,6 +922,7 @@ def main() -> int:
 
         send_port = free_port()
         cdp_port = free_port()
+        web_port = free_port()
         write_settings(
             app_dir,
             listen_port=send_port,
@@ -874,7 +930,11 @@ def main() -> int:
             auto_reconnect=True,
             lan_discovery=False,
             known_addrs={cli_id: f"127.0.0.1:{cli_host_port}"},
+            web_enabled=True,
+            web_port=web_port,
         )
+        startup_text = "startup-copy-" + os.urandom(4).hex()
+        write_clipboard(startup_text)
         log8 = root / "app8.log"
         logs.append(log8)
         app_proc = start_app(
@@ -883,6 +943,12 @@ def main() -> int:
         )
         wait_for_port(send_port, app_proc)
         wait_for_collected_line(host_lines, r"^SESSION_ESTABLISHED", timeout=30)
+        wait_for_history(app_dir, startup_text)
+        time.sleep(0.8)
+        assert not any(
+            line.startswith(f"[clipboard] {startup_text}") for line in host_lines.lines
+        ), "startup clipboard was broadcast to the trusted peer"
+        print("[ok] startup clipboard imported into local history without broadcasting")
 
         out_path = outbox / "app-report.bin"
         out_data = os.urandom(3 * 45056 + 4321)  # four chunks
@@ -956,10 +1022,55 @@ def main() -> int:
             )
             print("[ok] send_history_item re-sent an existing history entry without adding one")
 
+            # Backend validation through the real IPC bridge: invalid theme and
+            # privileged web ports are refused without changing live settings.
+            bad_theme = cdp_invoke(ws, "set_theme", json.dumps({"theme": "neon"}))
+            assert bad_theme.startswith("ERR:"), bad_theme
+            bad_port = cdp_invoke(
+                ws,
+                "set_settings",
+                json.dumps({
+                    "sensitivePolicy": "block",
+                    "retentionDays": 0,
+                    "webEnabled": None,
+                    "webPort": 80,
+                }),
+            )
+            assert bad_port.startswith("ERR:"), bad_port
+            print("[ok] IPC rejects unknown themes and privileged web ports")
+
+            # The pairing window now carries every candidate phone-web link
+            # (with QR SVGs) matching the running web server's addresses.
+            outcome = cdp_invoke(ws, "open_pairing", json.dumps({"ttlSecs": 60}))
+            assert outcome == "OK", f"open_pairing failed in the webview: {outcome}"
+            pairing_json = cdp_evaluate(
+                ws,
+                "window.__TAURI__.core.invoke('get_status')"
+                ".then((s) => JSON.stringify({webUrls: s.web_urls, pairing: s.pairing}))",
+            )
+            pairing_status = json.loads(str(pairing_json))
+            pairing = pairing_status.get("pairing")
+            assert pairing is not None, pairing_status
+            candidates = pairing.get("web_candidates") or []
+            assert candidates, pairing
+            assert candidates[0]["url"] == pairing["web_url"], pairing
+            assert any(
+                c["url"].startswith("http://") and f":{web_port}/#pair=" in c["url"]
+                for c in candidates
+            ), candidates
+            assert all(c.get("qr_svg") and "<svg" in c["qr_svg"] for c in candidates), candidates
+            assert pairing_status["webUrls"], pairing_status
+            assert all(u.startswith("http://") for u in pairing_status["webUrls"]), pairing_status
+            outcome = cdp_invoke(ws, "close_pairing", "{}")
+            assert outcome == "OK", f"close_pairing failed in the webview: {outcome}"
+            print(
+                f"[ok] pairing exposes {len(candidates)} phone-web candidate(s) with QR codes"
+            )
+
             # ---- 15. The embedded React UI renders the refreshed workspace and
             # its new interactions work in the real webview: stat cards,
             # command palette (Ctrl+K trigger), view navigation, received-files
-            # list and the light/dark theme switch.
+            # list and the theme switch persisted through the backend.
             ui_json = cdp_evaluate(
                 ws,
                 """(async () => {
@@ -1000,6 +1111,9 @@ def main() -> int:
                     await sleep(300);
                     out.settingsHeading =
                         (document.querySelector('.page-head h1') || {}).textContent || '';
+                    out.webUrlsShown = Array.from(document.querySelectorAll('.settings-view .mono'))
+                        .map((el) => el.textContent || '')
+                        .filter((text) => text.startsWith('http://'));
                     let rows = [];
                     for (let i = 0; i < 25; i++) {
                         rows = Array.from(document.querySelectorAll('.file-row strong'))
@@ -1008,15 +1122,27 @@ def main() -> int:
                         await sleep(100);
                     }
                     out.receivedRows = rows;
+                    // The real WebView2 profile is shared across runs; an older
+                    // alpha may have left the legacy localStorage key behind.
+                    // Clear it first so we can prove this build never writes it.
+                    localStorage.removeItem('pigeon-theme');
                     const themeCards = Array.from(document.querySelectorAll('.theme-card'));
                     out.themeCards = themeCards.length;
                     if (themeCards[2]) themeCards[2].click();
-                    await sleep(200);
+                    await sleep(150);
+                    let darkPersisted = false;
+                    for (let i = 0; i < 30; i++) {
+                        const s = await window.__TAURI__.core.invoke('get_status');
+                        if (s.settings && s.settings.theme === 'dark') {
+                            darkPersisted = true;
+                            break;
+                        }
+                        await sleep(100);
+                    }
+                    await sleep(150);
                     out.darkApplied = document.documentElement.dataset.theme === 'dark';
-                    out.darkStored = localStorage.getItem('pigeon-theme');
-                    if (themeCards[0]) themeCards[0].click();
-                    await sleep(200);
-                    out.systemRestored = !document.documentElement.dataset.theme;
+                    out.darkPersisted = darkPersisted;
+                    out.themeLocalStorage = localStorage.getItem('pigeon-theme');
                     return JSON.stringify(out);
                 })()""",
             )
@@ -1030,12 +1156,140 @@ def main() -> int:
             assert ui["devicesHeading"] == "Devices", ui
             assert ui["deviceCards"] >= 1 and ui["hasDropzone"], ui
             assert ui["settingsHeading"] == "Settings", ui
+            assert any(f":{web_port}/" in url for url in ui["webUrlsShown"]), ui
             assert "photo.bin" in ui["receivedRows"], ui
             assert ui["themeCards"] == 3, ui
-            assert ui["darkApplied"] and ui["darkStored"] == "dark", ui
-            assert ui["systemRestored"], ui
+            assert ui["darkApplied"] and ui["darkPersisted"], ui
+            assert ui["themeLocalStorage"] is None, ui
+            saved_settings = json.loads((app_dir / "settings.json").read_text(encoding="utf-8"))
+            assert saved_settings.get("theme") == "dark", saved_settings
+
+            system_json = cdp_evaluate(
+                ws,
+                """(async () => {
+                    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                    const cards = Array.from(document.querySelectorAll('.theme-card'));
+                    if (cards[0]) cards[0].click();
+                    await sleep(150);
+                    let persisted = false;
+                    for (let i = 0; i < 30; i++) {
+                        const s = await window.__TAURI__.core.invoke('get_status');
+                        if (s.settings && s.settings.theme === 'system') {
+                            persisted = true;
+                            break;
+                        }
+                        await sleep(100);
+                    }
+                    await sleep(150);
+                    return JSON.stringify({
+                        systemRestored: !document.documentElement.dataset.theme,
+                        systemPersisted: persisted,
+                        themeLocalStorage: localStorage.getItem('pigeon-theme'),
+                    });
+                })()""",
+            )
+            system_ui = json.loads(str(system_json))
+            assert system_ui["systemRestored"] and system_ui["systemPersisted"], system_ui
+            assert system_ui["themeLocalStorage"] is None, system_ui
+            saved_settings = json.loads((app_dir / "settings.json").read_text(encoding="utf-8"))
+            assert saved_settings.get("theme") == "system", saved_settings
             print(
-                "[ok] UI: command palette, navigation, received-files list and theme switch work"
+                "[ok] UI: command palette, navigation, received-files list and backend-persisted theme work"
+            )
+
+            # ---- 16. LAN web server: embedded page + assets with hardened
+            # headers, Origin/Host checks on /ws, and a real Noise XX message 1
+            # answered with binary message 2 through the WebSocket bridge.
+            status_json = cdp_evaluate(
+                ws,
+                "window.__TAURI__.core.invoke('get_status')"
+                ".then((s) => JSON.stringify({webUrl: s.web_url, webUrls: s.web_urls}))",
+            )
+            web_status = json.loads(str(status_json))
+            assert web_status["webUrls"], f"web server did not report URLs: {web_status}"
+            assert web_status["webUrl"] == web_status["webUrls"][0], web_status
+            assert web_status["webUrl"].endswith(f":{web_port}/"), web_status
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for path, expected_type, marker in (
+                ("/", "text/html", b'<div id="root">'),
+                ("/index.html", "text/html", b"PastePigeon"),
+                ("/app.js", "javascript", b"Noise_XX_25519_ChaChaPoly_BLAKE2s"),
+                ("/app.css", "text/css", b":root"),
+            ):
+                with opener.open(f"http://127.0.0.1:{web_port}{path}", timeout=10) as resp:
+                    assert resp.status == 200, (path, resp.status)
+                    headers = {k.lower(): v for k, v in resp.headers.items()}
+                    body = resp.read()
+                assert expected_type in headers.get("content-type", ""), (path, headers)
+                assert marker in body, f"{path} is missing its expected marker"
+                assert headers.get("cache-control") == "no-store", (path, headers)
+                assert headers.get("x-content-type-options") == "nosniff", (path, headers)
+                assert headers.get("x-frame-options") == "DENY", (path, headers)
+                assert headers.get("referrer-policy") == "no-referrer", (path, headers)
+                csp = headers.get("content-security-policy", "")
+                assert "default-src 'self'" in csp and "frame-ancestors 'none'" in csp, (
+                    path,
+                    csp,
+                )
+                assert headers.get("cross-origin-opener-policy") == "same-origin", (path, headers)
+                assert headers.get("cross-origin-resource-policy") == "same-origin", (path, headers)
+            print("[ok] web server serves embedded assets with CSP and hardening headers")
+
+            def ws_reject(host_header: str, origin: str | None) -> str:
+                key = base64.b64encode(os.urandom(16)).decode()
+                lines = [
+                    "GET /ws HTTP/1.1",
+                    f"Host: {host_header}",
+                    "Upgrade: websocket",
+                    "Connection: Upgrade",
+                    f"Sec-WebSocket-Key: {key}",
+                    "Sec-WebSocket-Version: 13",
+                ]
+                if origin is not None:
+                    lines.append(f"Origin: {origin}")
+                with socket.create_connection(("127.0.0.1", web_port), timeout=10) as sock:
+                    sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+                    data = b""
+                    while b"\r\n" not in data:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                return data.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+
+            for host_header, origin in (
+                (f"127.0.0.1:{web_port}", "http://evil.example"),
+                (f"evil.example:{web_port}", None),
+                (f"evil.example:{web_port}", f"http://evil.example:{web_port}"),
+                (f"127.0.0.1:{web_port}", f"http://127.0.0.1:{web_port + 1}"),
+            ):
+                status_line = ws_reject(host_header, origin)
+                assert "403" in status_line, (host_header, origin, status_line)
+            print("[ok] web /ws rejects foreign Origin and non-local Host with 403")
+
+            noise_ws = MiniWs(
+                f"ws://127.0.0.1:{web_port}/ws",
+                origin=f"http://127.0.0.1:{web_port}",
+            )
+            try:
+                alice_pub = bytes.fromhex(
+                    "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+                )
+                noise_ws.send_binary(struct.pack(">I", len(alice_pub)) + alice_pub)
+                reply = b""
+                for _ in range(8):
+                    reply += noise_ws.recv_binary()
+                    if len(reply) >= 4 and len(reply) >= 4 + struct.unpack(">I", reply[:4])[0]:
+                        break
+            finally:
+                noise_ws.close()
+            assert len(reply) > 4, f"Noise handshake reply too short: {len(reply)}"
+            reply_len = struct.unpack(">I", reply[:4])[0]
+            assert reply_len == len(reply) - 4, (reply_len, len(reply))
+            assert reply_len >= 64, f"unexpected Noise message 2 length: {reply_len}"
+            print(
+                f"[ok] web /ws bridged a real Noise XX handshake (binary message 2, {reply_len} bytes)"
             )
         finally:
             ws.close()

@@ -59,12 +59,24 @@ pub struct PeerDto {
     pub sending_file: bool,
 }
 
+/// One candidate phone-web pairing link plus its QR code (if QR generation
+/// succeeded). The UI lets the user pick another address when a PC has
+/// multiple network adapters.
+#[derive(Debug, Clone, Serialize)]
+pub struct WebCandidateDto {
+    pub url: String,
+    pub qr_svg: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PairingInfoDto {
     pub uri: String,
     pub qr_svg: String,
+    /// Primary phone-web link and QR (first candidate).
     pub web_url: Option<String>,
     pub web_qr_svg: Option<String>,
+    /// Every candidate phone-web link, best LAN address first.
+    pub web_candidates: Vec<WebCandidateDto>,
     pub host: String,
     pub expires_in_ms: u64,
     pub name: String,
@@ -82,6 +94,8 @@ pub struct SettingsDto {
     pub autostart: bool,
     pub web_enabled: bool,
     pub web_port: u16,
+    /// `"system"`, `"light"` or `"dark"` (persisted in `settings.json`).
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +115,8 @@ pub struct StatusDto {
     /// Folder where verified incoming files are saved.
     pub received_dir: String,
     pub web_url: Option<String>,
+    /// Every candidate phone-web base URL, best first.
+    pub web_urls: Vec<String>,
     pub web_error: Option<String>,
     pub version: String,
     pub protocol: String,
@@ -128,7 +144,9 @@ impl HistoryDto {
     pub fn from_entry(entry: &HistoryEntry) -> Self {
         let (source, source_device_name) = match &entry.source {
             EntrySource::Local => ("local".to_string(), None),
-            EntrySource::Remote { device_name, .. } => ("remote".to_string(), Some(device_name.clone())),
+            EntrySource::Remote { device_name, .. } => {
+                ("remote".to_string(), Some(device_name.clone()))
+            }
         };
         let item = &entry.item;
         Self {

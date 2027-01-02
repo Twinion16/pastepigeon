@@ -1,4 +1,4 @@
-// Test harness: drives the REAL `pigeon.exe` CLI host over TCP using the same
+// Test harness: drives the REAL `pigeon` CLI host over TCP using the same
 // `Channel` interface the browser uses for WebSockets. Nothing is mocked.
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -20,7 +20,8 @@ export const REPO_ROOT = path.resolve(
 export function pigeonBin(): string {
   const override = process.env.PIGEON_BIN;
   if (override) return override;
-  return path.join(REPO_ROOT, "target", "debug", "pigeon.exe");
+  const exe = process.platform === "win32" ? "pigeon.exe" : "pigeon";
+  return path.join(REPO_ROOT, "target", "debug", exe);
 }
 
 export function makeTempDir(label: string): string {

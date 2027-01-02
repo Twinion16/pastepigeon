@@ -13,12 +13,12 @@ use pigeon_core::discovery::{DiscoveryResponder, DEFAULT_DISCOVERY_PORT};
 use pigeon_core::history::{History, DEFAULT_MAX_ENTRIES};
 use pigeon_core::identity::{Identity, Platform};
 use pigeon_core::protocol::WireMessage;
-use pigeon_core::transfer::OutgoingFile;
 use pigeon_core::sync::{SensitivePolicy, SyncEngine, SyncPolicy};
+use pigeon_core::transfer::OutgoingFile;
 use pigeon_core::{now_ms, PairingOffer, TrustStore, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 
-use crate::dto::{DeviceDto, PairingInfoDto, PeerDto, SettingsDto, StatusDto};
+use crate::dto::{DeviceDto, PairingInfoDto, PeerDto, SettingsDto, StatusDto, WebCandidateDto};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 47823;
 pub const DEFAULT_WEB_PORT: u16 = 47825;
@@ -48,6 +48,35 @@ fn default_discovery_port() -> u16 {
 
 fn default_web_port() -> u16 {
     DEFAULT_WEB_PORT
+}
+
+/// Persisted appearance preference (`settings.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeSetting {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeSetting {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
 }
 
 /// User-adjustable settings persisted to `settings.json`.
@@ -82,6 +111,9 @@ pub struct Settings {
     /// Port for the phone web client (`0` disables).
     #[serde(default = "default_web_port")]
     pub web_port: u16,
+    /// Appearance preference (system / light / dark).
+    #[serde(default)]
+    pub theme: ThemeSetting,
 }
 
 impl Default for Settings {
@@ -97,6 +129,7 @@ impl Default for Settings {
             discovery_port: DEFAULT_DISCOVERY_PORT,
             web_enabled: true,
             web_port: DEFAULT_WEB_PORT,
+            theme: ThemeSetting::System,
         }
     }
 }
@@ -171,8 +204,8 @@ pub struct ActiveOffer {
     pub offer: PairingOffer,
     pub uri: String,
     pub qr_svg: String,
-    pub web_url: Option<String>,
-    pub web_qr_svg: Option<String>,
+    /// Phone-web pairing links for every candidate LAN address, best first.
+    pub web_candidates: Vec<WebCandidateDto>,
 }
 
 /// Commands sent to a live session thread.
@@ -232,7 +265,10 @@ pub struct ListenState {
 pub struct WebListenState {
     #[allow(dead_code)]
     pub local_addr: Option<SocketAddr>,
+    /// Primary URL (first candidate), kept for convenience.
     pub url: Option<String>,
+    /// Every candidate base URL (`http://<lan-ip>:<port>/`), best first.
+    pub urls: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -272,12 +308,9 @@ impl AppState {
     pub fn load(dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("creating data folder: {e}"))?;
         let paths = DataPaths::new(dir);
-        let identity = Identity::load_or_create(
-            &paths.identity,
-            &default_device_name(),
-            Platform::Windows,
-        )
-        .map_err(|e| format!("loading device identity: {e}"))?;
+        let identity =
+            Identity::load_or_create(&paths.identity, &default_device_name(), Platform::Windows)
+                .map_err(|e| format!("loading device identity: {e}"))?;
         let trust = TrustStore::load_or_default(&paths.trust)
             .map_err(|e| format!("loading trust store: {e}"))?;
         let settings = Settings::load_or_default(&paths.settings)?;
@@ -368,14 +401,19 @@ pub fn build_status(state: &AppState) -> StatusDto {
 
     let pairing = {
         let guard = state.pairing.lock_ok();
-        guard.as_ref().map(|active| PairingInfoDto {
-            uri: active.uri.clone(),
-            qr_svg: active.qr_svg.clone(),
-            web_url: active.web_url.clone(),
-            web_qr_svg: active.web_qr_svg.clone(),
-            host: active.offer.host.to_string(),
-            expires_in_ms: active.offer.remaining_ms(now),
-            name: active.offer.name.clone(),
+        guard.as_ref().map(|active| {
+            let web_url = active.web_candidates.first().map(|c| c.url.clone());
+            let web_qr_svg = active.web_candidates.first().and_then(|c| c.qr_svg.clone());
+            PairingInfoDto {
+                uri: active.uri.clone(),
+                qr_svg: active.qr_svg.clone(),
+                web_url,
+                web_qr_svg,
+                web_candidates: active.web_candidates.clone(),
+                host: active.offer.host.to_string(),
+                expires_in_ms: active.offer.remaining_ms(now),
+                name: active.offer.name.clone(),
+            }
         })
     };
 
@@ -425,10 +463,12 @@ pub fn build_status(state: &AppState) -> StatusDto {
             autostart: crate::autostart::is_enabled(),
             web_enabled: settings.web_enabled,
             web_port: settings.web_port,
+            theme: settings.theme.as_str().to_string(),
         },
         data_dir: state.paths.dir.display().to_string(),
         received_dir: state.paths.received_dir().display().to_string(),
         web_url: web.url,
+        web_urls: web.urls,
         web_error: web.error,
         version: env!("CARGO_PKG_VERSION").to_string(),
         protocol: PROTOCOL_VERSION.to_string(),
@@ -458,5 +498,27 @@ pub fn bind_listener(state: &AppState) -> Option<std::net::TcpListener> {
             eprintln!("pastepigeon: {message}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_settings_files_default_new_fields() {
+        let settings: Settings = serde_json::from_str(r#"{"listen_port": 47823}"#).unwrap();
+        assert_eq!(settings.theme, ThemeSetting::System);
+        assert!(settings.web_enabled);
+        assert_eq!(settings.web_port, DEFAULT_WEB_PORT);
+    }
+
+    #[test]
+    fn theme_parse_accepts_only_known_values() {
+        assert_eq!(ThemeSetting::parse("system"), Some(ThemeSetting::System));
+        assert_eq!(ThemeSetting::parse("light"), Some(ThemeSetting::Light));
+        assert_eq!(ThemeSetting::parse("dark"), Some(ThemeSetting::Dark));
+        assert_eq!(ThemeSetting::parse("Dark"), None);
+        assert_eq!(ThemeSetting::parse("neon"), None);
     }
 }

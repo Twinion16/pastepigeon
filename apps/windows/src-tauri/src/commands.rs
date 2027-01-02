@@ -14,11 +14,20 @@ use pigeon_core::transfer::{OutgoingFile, MAX_FILE_BYTES};
 use pigeon_core::{now_ms, DevicePermissions, PairingOffer};
 use tauri::{AppHandle, Emitter, State};
 
-use crate::dto::{HistoryDto, ReceivedFileDto, StatusDto};
+use crate::dto::{HistoryDto, ReceivedFileDto, StatusDto, WebCandidateDto};
 use crate::net;
 use crate::state::{
-    build_status, cancel_pending_pairing, ActiveOffer, AppState, LockExt, SessionCmd,
+    build_status, cancel_pending_pairing, ActiveOffer, AppState, LockExt, SessionCmd, ThemeSetting,
 };
+
+/// Web UI port must be `0` (disabled) or an unprivileged port in 1024–65535.
+fn validate_web_port(port: u16) -> Result<u16, String> {
+    if port == 0 || port >= 1024 {
+        Ok(port)
+    } else {
+        Err("Web port must be 0 (disabled) or between 1024 and 65535.".into())
+    }
+}
 
 #[tauri::command]
 pub fn get_status(state: State<'_, AppState>) -> Result<StatusDto, String> {
@@ -67,10 +76,7 @@ pub fn set_settings(
     let web_changed = {
         let mut settings = state.settings.lock_ok();
         let new_web_enabled = web_enabled.unwrap_or(settings.web_enabled);
-        let new_web_port = web_port.unwrap_or(settings.web_port);
-        if new_web_port == 1 {
-            return Err("Web port must be 0 (disabled) or a valid port from 1024 to 65535.".into());
-        }
+        let new_web_port = validate_web_port(web_port.unwrap_or(settings.web_port))?;
         let changed = new_web_enabled != settings.web_enabled || new_web_port != settings.web_port;
         settings.sensitive_policy = policy;
         settings.retention_days = retention_days;
@@ -87,7 +93,7 @@ pub fn set_settings(
     if web_changed {
         crate::web::restart_web_server(&app);
         // Refresh the open pairing QR so it reflects the new web URL.
-        refresh_pairing_web(&app, &state);
+        refresh_pairing_web(&state);
     }
     Ok(build_status(&state))
 }
@@ -101,11 +107,18 @@ pub fn set_sync_paused(state: State<'_, AppState>, paused: bool) -> Result<Statu
     Ok(build_status(&state))
 }
 
+/// Persist the System / Light / Dark appearance preference in `settings.json`.
 #[tauri::command]
-pub fn set_auto_reconnect(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<StatusDto, String> {
+pub fn set_theme(state: State<'_, AppState>, theme: String) -> Result<StatusDto, String> {
+    let parsed = ThemeSetting::parse(&theme)
+        .ok_or_else(|| "Theme must be system, light or dark.".to_string())?;
+    state.settings.lock_ok().theme = parsed;
+    state.save_settings()?;
+    Ok(build_status(&state))
+}
+
+#[tauri::command]
+pub fn set_auto_reconnect(state: State<'_, AppState>, enabled: bool) -> Result<StatusDto, String> {
     state.settings.lock_ok().auto_reconnect = enabled;
     state.save_settings()?;
     Ok(build_status(&state))
@@ -128,32 +141,28 @@ pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<Status
     Ok(build_status(&state))
 }
 
-fn web_pairing_for_uri(_app: &AppHandle, state: &AppState, uri: &str) -> (Option<String>, Option<String>) {
-    let web = state.web.lock_ok().clone();
-    let Some(base) = web.url else {
-        return (None, None);
-    };
+fn web_pairing_for_uri(state: &AppState, uri: &str) -> Vec<WebCandidateDto> {
+    let bases = state.web.lock_ok().urls.clone();
     let encoded = URL_SAFE_NO_PAD.encode(uri.as_bytes());
-    let base = base.trim_end_matches('/');
-    let web_url = format!("{base}/#pair={encoded}");
-    match make_qr_svg(&web_url) {
-        Ok(svg) => (Some(web_url), Some(svg)),
-        Err(_) => (Some(web_url), None),
-    }
+    bases
+        .into_iter()
+        .map(|base| {
+            let url = format!("{}/#pair={encoded}", base.trim_end_matches('/'));
+            let qr_svg = make_qr_svg(&url).ok();
+            WebCandidateDto { url, qr_svg }
+        })
+        .collect()
 }
 
-fn refresh_pairing_web(app: &AppHandle, state: &AppState) {
+fn refresh_pairing_web(state: &AppState) {
     let mut guard = state.pairing.lock_ok();
     if let Some(active) = guard.as_mut() {
-        let (web_url, web_qr_svg) = web_pairing_for_uri(app, state, &active.uri);
-        active.web_url = web_url;
-        active.web_qr_svg = web_qr_svg;
+        active.web_candidates = web_pairing_for_uri(state, &active.uri);
     }
 }
 
 #[tauri::command]
 pub fn open_pairing(
-    app: AppHandle,
     state: State<'_, AppState>,
     ttl_secs: Option<u64>,
 ) -> Result<StatusDto, String> {
@@ -170,19 +179,14 @@ pub fn open_pairing(
     let ttl_secs = ttl_secs.unwrap_or(300).clamp(30, 3600);
     let identity = state.identity.lock_ok().clone();
     let host = net::advertised_addr(local_addr.port());
-    let offer = PairingOffer::new(
-        &identity,
-        host,
-        ttl_secs.saturating_mul(1000),
-        now_ms(),
-    )
-    .map_err(|e| format!("Could not create a pairing window: {e}"))?;
+    let offer = PairingOffer::new(&identity, host, ttl_secs.saturating_mul(1000), now_ms())
+        .map_err(|e| format!("Could not create a pairing window: {e}"))?;
     let uri = offer
         .uri()
         .map_err(|e| format!("Could not create a pairing link: {e}"))?
         .to_uri();
     let qr_svg = make_qr_svg(&uri)?;
-    let (web_url, web_qr_svg) = web_pairing_for_uri(&app, &state, &uri);
+    let web_candidates = web_pairing_for_uri(&state, &uri);
 
     // Replacing a window invalidates prompts from the previous one.
     cancel_pending_pairing(&state);
@@ -190,8 +194,7 @@ pub fn open_pairing(
         offer,
         uri,
         qr_svg,
-        web_url,
-        web_qr_svg,
+        web_candidates,
     });
     Ok(build_status(&state))
 }
@@ -204,11 +207,7 @@ pub fn close_pairing(state: State<'_, AppState>) -> Result<StatusDto, String> {
 }
 
 #[tauri::command]
-pub fn respond_pairing(
-    state: State<'_, AppState>,
-    id: u64,
-    approve: bool,
-) -> Result<(), String> {
+pub fn respond_pairing(state: State<'_, AppState>, id: u64, approve: bool) -> Result<(), String> {
     let sender = state.pending_pairing.lock_ok().remove(&id);
     match sender {
         Some(tx) => tx
@@ -256,7 +255,14 @@ pub fn history_action(
                 let id = require_id(&id)?;
                 let value = value.unwrap_or_default();
                 let trimmed = value.trim();
-                history.set_collection(&id, if trimmed.is_empty() { None } else { Some(trimmed) })
+                history.set_collection(
+                    &id,
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    },
+                )
             }
             "delete" => {
                 let id = require_id(&id)?;
@@ -289,8 +295,7 @@ pub fn copy_text(state: State<'_, AppState>, text: String) -> Result<(), String>
     }
     // Prime the engine so the watcher treats the change as already known.
     state.engine.lock_ok().prime_clipboard(Some(&text));
-    crate::clipboard::write_text(&text)
-        .map_err(|e| format!("Could not copy to the clipboard: {e}"))
+    crate::clipboard::write_text(&text).map_err(|e| format!("Could not copy to the clipboard: {e}"))
 }
 
 #[tauri::command]
@@ -520,9 +525,10 @@ pub fn connect_trusted_device(
     device_id: String,
     addr: String,
 ) -> Result<(), String> {
-    let parsed: SocketAddr = addr.trim().parse().map_err(|_| {
-        "Enter the address as IP:port, for example 192.168.1.25:47823.".to_string()
-    })?;
+    let parsed: SocketAddr = addr
+        .trim()
+        .parse()
+        .map_err(|_| "Enter the address as IP:port, for example 192.168.1.25:47823.".to_string())?;
     {
         let trust = state.trust.lock_ok();
         if trust.find_by_id(&device_id).is_none() {
@@ -571,7 +577,21 @@ fn make_qr_svg(uri: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::list_received_in;
+    use super::{list_received_in, validate_web_port};
+
+    #[test]
+    fn web_port_accepts_disabled_and_unprivileged_ports_only() {
+        assert_eq!(validate_web_port(0), Ok(0));
+        assert_eq!(validate_web_port(1024), Ok(1024));
+        assert_eq!(validate_web_port(47825), Ok(47825));
+        assert_eq!(validate_web_port(65535), Ok(65535));
+        for rejected in [1, 80, 443, 1023] {
+            assert!(
+                validate_web_port(rejected).is_err(),
+                "{rejected} should be rejected"
+            );
+        }
+    }
 
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -594,7 +614,8 @@ mod tests {
         std::fs::create_dir(dir.join("subdir")).unwrap();
 
         // Make sure the ordering is deterministic even on coarse filesystems.
-        let base = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         std::fs::File::options()
             .write(true)
             .open(dir.join("older.txt"))

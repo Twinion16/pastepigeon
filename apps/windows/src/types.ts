@@ -24,11 +24,18 @@ export interface PeerDto {
   sending_file: boolean;
 }
 
+export interface WebCandidateDto {
+  url: string;
+  qr_svg: string | null;
+}
+
 export interface PairingInfoDto {
   uri: string;
   qr_svg: string;
   web_url: string | null;
   web_qr_svg: string | null;
+  /** Phone-web pairing links for every candidate LAN address, best first. */
+  web_candidates: WebCandidateDto[];
   host: string;
   expires_in_ms: number;
   name: string;
@@ -44,6 +51,8 @@ export interface SettingsDto {
   autostart: boolean;
   web_enabled: boolean;
   web_port: number;
+  /** Persisted appearance preference (`settings.json`). */
+  theme: ThemePref;
 }
 
 export interface StatusDto {
@@ -61,6 +70,8 @@ export interface StatusDto {
   data_dir: string;
   received_dir: string;
   web_url: string | null;
+  /** Every candidate phone-web base URL, best first. */
+  web_urls: string[];
   web_error: string | null;
   version: string;
   protocol: string;

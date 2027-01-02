@@ -1,9 +1,25 @@
 ﻿import { useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../api";
 import { Icon } from "../icons";
-import type { PairingInfoDto, StatusDto } from "../types";
+import type { PairingInfoDto, StatusDto, WebCandidateDto } from "../types";
 import { ProgressBar } from "../ui";
 import { countdown, errorText } from "../util";
+
+function candidateHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+function candidatePort(url: string): string {
+  try {
+    return new URL(url).port || "80";
+  } catch {
+    return "47825";
+  }
+}
 
 function PairingQrCard({
   pairing,
@@ -22,6 +38,24 @@ function PairingQrCard({
   const [copied, setCopied] = useState<"web" | "app" | null>(null);
   const firedExpired = useRef(false);
   const [mode, setMode] = useState<"web" | "app">(pairing.web_url ? "web" : "app");
+  const [candidateIndex, setCandidateIndex] = useState(0);
+
+  // Prefer the candidate list (one entry per LAN adapter, best first) and fall
+  // back to the top-level fields for older backends.
+  const candidates = useMemo(() => {
+    const list: WebCandidateDto[] = pairing.web_candidates?.length
+      ? pairing.web_candidates
+      : pairing.web_url
+        ? [{ url: pairing.web_url, qr_svg: pairing.web_qr_svg }]
+        : [];
+    return list.filter(
+      (candidate): candidate is WebCandidateDto & { qr_svg: string } => !!candidate.qr_svg,
+    );
+  }, [pairing.web_candidates, pairing.web_url, pairing.web_qr_svg]);
+
+  useEffect(() => {
+    setCandidateIndex(0);
+  }, [pairing.uri]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 500);
@@ -62,10 +96,13 @@ function PairingQrCard({
   }
 
   const expiringSoon = remaining < 30_000;
-  const webAvailable = !!pairing.web_url && !!pairing.web_qr_svg;
+  const webAvailable = candidates.length > 0;
+  const safeIndex = Math.min(candidateIndex, Math.max(0, candidates.length - 1));
+  const activeCandidate = candidates[safeIndex] ?? null;
   const activeMode = mode === "web" && webAvailable ? "web" : "app";
-  const activeQr = activeMode === "web" ? pairing.web_qr_svg! : pairing.qr_svg;
-  const activeUri = activeMode === "web" ? pairing.web_url! : pairing.uri;
+  const activeQr = activeMode === "web" ? activeCandidate!.qr_svg : pairing.qr_svg;
+  const activeUri = activeMode === "web" ? activeCandidate!.url : pairing.uri;
+  const activeWebPort = activeMode === "web" ? candidatePort(activeUri) : "47825";
 
   return (
     <div className="pair-card">
@@ -100,6 +137,31 @@ function PairingQrCard({
         </p>
         {!webAvailable && (
           <p className="muted small">The phone web link is unavailable (web server disabled or not running). You can still pair with the PastePigeon app or CLI link.</p>
+        )}
+        {activeMode === "web" && candidates.length > 1 && (
+          <label className="field inline pair-address">
+            <span>Network address</span>
+            <select
+              value={safeIndex}
+              onChange={(e) => setCandidateIndex(Number(e.target.value))}
+              aria-label="Phone web network address"
+            >
+              {candidates.map((candidate, index) => (
+                <option key={candidate.url} value={index}>
+                  {candidateHost(candidate.url)}
+                  {index === 0 ? " (recommended)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {activeMode === "web" && (
+          <p className="muted small">
+            If your phone can&apos;t open the page, make sure both devices are on the same Wi-Fi
+            (guest networks and AP isolation block them) and allow PastePigeon through Windows
+            Firewall on TCP 47823 and TCP {activeWebPort}. The phone browser can&apos;t read its
+            own clipboard automatically — paste copied text into the page to send it.
+          </p>
         )}
         <div className="pair-timer">
           <ProgressBar

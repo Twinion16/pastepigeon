@@ -15,16 +15,18 @@ use pigeon_core::discovery::{AnnouncementInfo, DiscoveryBrowser, DiscoveryRespon
 use pigeon_core::protocol::{AckStatus, WireMessage};
 use pigeon_core::transfer::{FileOffer, FileReceiver, OutgoingFile};
 use pigeon_core::{accept_connection, connect_trusted, now_ms};
-use pigeon_core::{
-    ActiveSession, AuthPrompt, CaptureOutcome, RemoteOutcome, Session, TrustStore,
-};
+use pigeon_core::{ActiveSession, AuthPrompt, CaptureOutcome, RemoteOutcome, Session, TrustStore};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dto::{PairingRequestEvent, ToastEvent, TransferProgressEvent};
+use crate::rate_limit::RateLimiter;
 use crate::state::{AppState, LockExt, SessionCmd, SessionHandle};
 
 /// Maximum simultaneous inbound handshakes; excess connections are dropped.
 const MAX_ADMISSIONS: u64 = 16;
+/// Per-source-IP limit for new inbound TCP connections on the device port.
+const INBOUND_RATE_LIMIT: u32 = 30;
+const INBOUND_RATE_WINDOW: Duration = Duration::from_secs(10);
 /// How long the SAS prompt stays open on this PC before auto-declining.
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often a session thread polls its socket for incoming frames.
@@ -57,28 +59,199 @@ impl Drop for CountGuard<'_> {
     }
 }
 
-/// Best LAN address to advertise in QR codes: the local address of the
-/// default route, falling back to loopback when offline.
-pub fn advertised_addr(port: u16) -> SocketAddr {
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-        if socket.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local) = socket.local_addr() {
-                if !local.ip().is_unspecified() && !local.ip().is_loopback() {
-                    return SocketAddr::new(local.ip(), port);
-                }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LanInterface {
+    name: String,
+    ip: Ipv4Addr,
+}
+
+fn usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_documentation()
+}
+
+/// Lower is better. Virtual adapters (Hyper-V, WSL, Docker, VPN tunnels) are
+/// ranked last because phones on the Wi-Fi cannot reach them even though they
+/// often win the default-route lookup on developer machines.
+fn interface_penalty(name: &str) -> u8 {
+    let normalized = name.trim().to_ascii_lowercase();
+    const VIRTUAL: &[&str] = &[
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "virtualbox",
+        "vmware",
+        "docker",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "openvpn",
+        "tap-",
+        "tun",
+        "vpn",
+        "loopback",
+        "bluetooth",
+        "npcap",
+        "hamachi",
+        "radmin",
+        "teredo",
+        "isatap",
+    ];
+    if VIRTUAL.iter().any(|marker| normalized.contains(marker)) {
+        return 50;
+    }
+    const WIRELESS: &[&str] = &["wi-fi", "wifi", "wlan", "wireless", "无线"];
+    if WIRELESS.iter().any(|marker| normalized.contains(marker)) || normalized.starts_with("wl") {
+        return 0;
+    }
+    const WIRED: &[&str] = &["ethernet", "本地连接", "以太网"];
+    if WIRED.iter().any(|marker| normalized.contains(marker))
+        || normalized.starts_with("eth")
+        || normalized.starts_with("en")
+    {
+        return 5;
+    }
+    10
+}
+
+fn ip_class_penalty(ip: Ipv4Addr) -> u8 {
+    let octets = ip.octets();
+    if ip.is_private() {
+        0
+    } else if octets[0] == 100 && (octets[1] & 0xc0) == 64 {
+        // Carrier-grade NAT (100.64.0.0/10) is commonly a VPN overlay such as
+        // Tailscale, so keep it behind ordinary LAN ranges.
+        2
+    } else {
+        1
+    }
+}
+
+/// Rank usable IPv4 LAN candidates: real wireless/wired private addresses
+/// first, virtual adapters and VPN overlays last. `route_ip` (the address the
+/// default route would use) only breaks ties.
+type ScoredLanIp = ((u8, u8, u8, [u8; 4]), Ipv4Addr);
+
+fn rank_lan_ips(interfaces: &[LanInterface], route_ip: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut scored: Vec<ScoredLanIp> = Vec::new();
+    for iface in interfaces {
+        if !usable_lan_ipv4(iface.ip) {
+            continue;
+        }
+        let score = (
+            interface_penalty(&iface.name),
+            ip_class_penalty(iface.ip),
+            u8::from(route_ip != Some(iface.ip)),
+            iface.ip.octets(),
+        );
+        scored.push((score, iface.ip));
+    }
+    scored.sort_by_key(|(score, _)| *score);
+    let mut result: Vec<Ipv4Addr> = Vec::new();
+    for (_, ip) in scored {
+        if !result.contains(&ip) {
+            result.push(ip);
+        }
+    }
+    result
+}
+
+fn route_local_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Connecting a UDP socket sends no packets; it only asks the OS which
+    // local address the default route would use.
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if usable_lan_ipv4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+/// All LAN addresses to advertise, best candidate first. Falls back to
+/// loopback only when no usable network interface exists.
+pub fn lan_addrs(port: u16) -> Vec<SocketAddr> {
+    let mut interfaces = Vec::new();
+    if let Ok(list) = if_addrs::get_if_addrs() {
+        for iface in list {
+            if !iface.is_oper_up() || iface.is_p2p {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                interfaces.push(LanInterface {
+                    name: iface.name,
+                    ip: v4.ip,
+                });
             }
         }
     }
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    let route_ip = route_local_ipv4();
+    let mut ips = rank_lan_ips(&interfaces, route_ip);
+    if ips.is_empty() {
+        if let Some(ip) = route_ip {
+            ips.push(ip);
+        }
+    }
+    if ips.is_empty() {
+        ips.push(Ipv4Addr::LOCALHOST);
+    }
+    ips.into_iter()
+        .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+        .collect()
+}
+
+/// Best LAN address to advertise in QR codes: the top-ranked interface, or
+/// loopback when offline.
+pub fn advertised_addr(port: u16) -> SocketAddr {
+    lan_addrs(port)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
+/// Import clipboard text that was already present when the app launched into
+/// local history without broadcasting it to peers. While sync is paused only
+/// the clipboard state is primed, matching the normal paused behaviour.
+pub fn import_startup_clipboard(app: &AppHandle, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    if state.settings.lock_ok().sync_paused {
+        state.engine.lock_ok().prime_clipboard(Some(text));
+        return;
+    }
+    let outcome = state.engine.lock_ok().capture_local(text, now_ms());
+    if matches!(outcome, CaptureOutcome::Stored { .. }) {
+        if let Err(error) = state.save_history() {
+            eprintln!("pastepigeon: {error}");
+        }
+        let _ = app.emit("refresh", ());
+    }
 }
 
 /// Accept connections forever on the bound listener.
 pub fn spawn_listener(app: AppHandle, listener: TcpListener) {
     thread::spawn(move || {
+        let limiter = RateLimiter::new(INBOUND_RATE_LIMIT, INBOUND_RATE_WINDOW);
         for incoming in listener.incoming() {
             match incoming {
                 Ok(stream) => {
-                    let active = app.state::<AppState>().active_admissions.load(Ordering::SeqCst);
+                    let Some(peer) = stream.peer_addr().ok() else {
+                        drop(stream);
+                        continue;
+                    };
+                    if !limiter.allow(peer.ip()) {
+                        drop(stream);
+                        continue;
+                    }
+                    let active = app
+                        .state::<AppState>()
+                        .active_admissions
+                        .load(Ordering::SeqCst);
                     if active >= MAX_ADMISSIONS {
                         drop(stream);
                         continue;
@@ -205,7 +378,11 @@ pub(crate) fn handle_incoming(app: AppHandle, stream: TcpStream) {
             }
         }
         *state.pairing.lock_ok() = None;
-        emit_toast(&app, "success", &format!("Paired with {}.", active.peer.name));
+        emit_toast(
+            &app,
+            "success",
+            &format!("Paired with {}.", active.peer.name),
+        );
     }
 
     spawn_session(&app, active);
@@ -407,9 +584,8 @@ fn session_loop(
                     match transfer.file.next_chunk() {
                         Ok(Some(chunk)) => {
                             if let Err(error) = session.send(&chunk) {
-                                failure = Some(format!(
-                                    "the connection closed while sending: {error}"
-                                ));
+                                failure =
+                                    Some(format!("the connection closed while sending: {error}"));
                                 break;
                             }
                         }
@@ -417,9 +593,8 @@ fn session_loop(
                             match session.send(&transfer.file.complete_message()) {
                                 Ok(()) => transfer.phase = SendPhase::AwaitingResult,
                                 Err(error) => {
-                                    failure = Some(format!(
-                                        "could not finish the transfer: {error}"
-                                    ));
+                                    failure =
+                                        Some(format!("could not finish the transfer: {error}"));
                                 }
                             }
                             break;
@@ -588,9 +763,7 @@ fn handle_peer_message(
                         // Remember the hash before writing the clipboard so the
                         // resulting OS change notification is not captured as a
                         // fresh local copy and echoed back to peers.
-                        RemoteOutcome::Stored { item }
-                            if permissions.auto_apply && !paused =>
-                        {
+                        RemoteOutcome::Stored { item } if permissions.auto_apply && !paused => {
                             engine.note_applied_to_clipboard(item);
                             true
                         }
@@ -611,7 +784,9 @@ fn handle_peer_message(
                                     // Keep engine state honest: the text is in
                                     // history but never reached the clipboard.
                                     state.engine.lock_ok().forget_clipboard_state();
-                                    eprintln!("pastepigeon: could not apply clipboard item: {error}");
+                                    eprintln!(
+                                        "pastepigeon: could not apply clipboard item: {error}"
+                                    );
                                     toast = Some((
                                         "warning",
                                         format!(
@@ -643,11 +818,16 @@ fn handle_peer_message(
                     RemoteOutcome::BlockedSensitive { reasons } => {
                         ack_status = AckStatus::BlockedSensitive;
                         ack_reason = Some(reasons.join(","));
-                        toast = Some(("warning", format!("Blocked sensitive content from {peer_name}.")));
+                        toast = Some((
+                            "warning",
+                            format!("Blocked sensitive content from {peer_name}."),
+                        ));
                     }
                     RemoteOutcome::Rejected { reason } => {
                         ack_status = AckStatus::Rejected;
-                        eprintln!("pastepigeon: rejected clipboard item from {peer_name}: {reason}");
+                        eprintln!(
+                            "pastepigeon: rejected clipboard item from {peer_name}: {reason}"
+                        );
                         ack_reason = Some(reason);
                         toast = Some((
                             "warning",
@@ -734,9 +914,7 @@ fn handle_peer_message(
                 }
             };
             match &response {
-                WireMessage::FileResponse {
-                    accepted: true, ..
-                } => {
+                WireMessage::FileResponse { accepted: true, .. } => {
                     emit_toast(
                         app,
                         "info",
@@ -793,19 +971,13 @@ fn handle_peer_message(
         } => {
             let before = receiver
                 .active_progress()
-                .map(|(id, name, received, size)| (id.to_string(), name.to_string(), received, size));
+                .map(|(id, name, received, size)| {
+                    (id.to_string(), name.to_string(), received, size)
+                });
             if let Some(abort) = receiver.handle_chunk(&transfer_id, index, &data) {
                 if let Some((id, name, received, size)) = &before {
                     emit_transfer(
-                        app,
-                        peer_id,
-                        peer_name,
-                        "receive",
-                        id,
-                        name,
-                        *received,
-                        *size,
-                        "failed",
+                        app, peer_id, peer_name, "receive", id, name, *received, *size, "failed",
                     );
                 }
                 if let WireMessage::FileResult {
@@ -848,7 +1020,9 @@ fn handle_peer_message(
         WireMessage::FileComplete { transfer_id } => {
             let before = receiver
                 .active_progress()
-                .map(|(id, name, received, size)| (id.to_string(), name.to_string(), received, size));
+                .map(|(id, name, received, size)| {
+                    (id.to_string(), name.to_string(), received, size)
+                });
             if let Some((id, name, _, size)) = &before {
                 emit_transfer(
                     app,
@@ -876,7 +1050,11 @@ fn handle_peer_message(
                             peer_name,
                             "receive",
                             id,
-                            if saved_name.is_empty() { name } else { &saved_name },
+                            if saved_name.is_empty() {
+                                name
+                            } else {
+                                &saved_name
+                            },
                             *size,
                             *size,
                             "done",
@@ -894,15 +1072,7 @@ fn handle_peer_message(
                 None => {
                     if let Some((id, name, _, size)) = &before {
                         emit_transfer(
-                            app,
-                            peer_id,
-                            peer_name,
-                            "receive",
-                            id,
-                            name,
-                            *size,
-                            *size,
-                            "failed",
+                            app, peer_id, peer_name, "receive", id, name, *size, *size, "failed",
                         );
                     }
                     if let WireMessage::FileResult {
@@ -914,10 +1084,7 @@ fn handle_peer_message(
                         emit_toast(
                             app,
                             "warning",
-                            &format!(
-                                "File from {peer_name} wasn't saved: {}",
-                                clean_reason(&why)
-                            ),
+                            &format!("File from {peer_name} wasn't saved: {}", clean_reason(&why)),
                         );
                     }
                 }
@@ -965,7 +1132,11 @@ fn handle_peer_message(
                     .map(clean_reason)
                     .filter(|r| !r.is_empty());
                 let suffix = why.map(|r| format!(": {r}")).unwrap_or_default();
-                emit_toast(app, "warning", &format!("{peer_name} declined {name}{suffix}"));
+                emit_toast(
+                    app,
+                    "warning",
+                    &format!("{peer_name} declined {name}{suffix}"),
+                );
                 let _ = app.emit("refresh", ());
                 return ControlFlow::Continue(());
             }
@@ -1044,7 +1215,11 @@ fn handle_peer_message(
                     Some(saved) if saved != name => format!(" as {saved}"),
                     _ => String::new(),
                 };
-                emit_toast(app, "success", &format!("Sent {name} to {peer_name}{detail}."));
+                emit_toast(
+                    app,
+                    "success",
+                    &format!("Sent {name} to {peer_name}{detail}."),
+                );
             } else {
                 let why = reason
                     .as_deref()
@@ -1069,9 +1244,9 @@ fn handle_peer_message(
         WireMessage::Pong { .. } => ControlFlow::Continue(()),
         WireMessage::Goodbye { .. } => ControlFlow::Break(()),
         // Handshake messages are only valid before admission.
-        WireMessage::Hello { .. } | WireMessage::HelloAck { .. } | WireMessage::SasConfirm { .. } => {
-            ControlFlow::Continue(())
-        }
+        WireMessage::Hello { .. }
+        | WireMessage::HelloAck { .. }
+        | WireMessage::SasConfirm { .. } => ControlFlow::Continue(()),
     }
 }
 
@@ -1199,17 +1374,23 @@ pub fn connect_trusted_async(app: AppHandle, device_id: String, addr: SocketAddr
     let identity = state.identity.lock_ok().clone();
     let trust: TrustStore = state.trust.lock_ok().clone();
 
-    thread::spawn(move || match connect_trusted(addr, &device_id, &identity, &trust, now_ms()) {
-        Ok(active) => {
-            remember_peer_addr(&app, &device_id, addr);
-            let name = active.peer.name.clone();
-            spawn_session(&app, active);
-            emit_toast(&app, "success", &format!("Secure link established with {name}."));
-        }
-        Err(error) => {
-            emit_toast(&app, "error", &format!("Could not connect: {error}"));
-        }
-    });
+    thread::spawn(
+        move || match connect_trusted(addr, &device_id, &identity, &trust, now_ms()) {
+            Ok(active) => {
+                remember_peer_addr(&app, &device_id, addr);
+                let name = active.peer.name.clone();
+                spawn_session(&app, active);
+                emit_toast(
+                    &app,
+                    "success",
+                    &format!("Secure link established with {name}."),
+                );
+            }
+            Err(error) => {
+                emit_toast(&app, "error", &format!("Could not connect: {error}"));
+            }
+        },
+    );
 }
 
 /// Answer LAN discovery probes while discovery is enabled and the TCP
@@ -1222,9 +1403,8 @@ pub fn spawn_discovery_responder(app: AppHandle) {
         return;
     }
     let provider_app = app.clone();
-    let result = DiscoveryResponder::spawn_with(
-        SocketAddr::from(([0, 0, 0, 0], port)),
-        move || {
+    let result =
+        DiscoveryResponder::spawn_with(SocketAddr::from(([0, 0, 0, 0], port)), move || {
             let state = provider_app.state::<AppState>();
             let enabled = state.settings.lock_ok().lan_discovery;
             if !enabled {
@@ -1237,8 +1417,7 @@ pub fn spawn_discovery_responder(app: AppHandle) {
                 name: identity.name,
                 listen_port,
             })
-        },
-    );
+        });
     match result {
         Ok(responder) => {
             app.state::<AppState>()
@@ -1311,8 +1490,7 @@ pub fn spawn_reconnect_loop(app: AppHandle) {
             // lazily and rebound if the configured UDP port changes.
             let mut discovered: HashMap<String, SocketAddr> = HashMap::new();
             if auto_reconnect && lan_discovery && discovery_port != 0 {
-                if browser.as_ref().map(DiscoveryBrowser::discovery_port) != Some(discovery_port)
-                {
+                if browser.as_ref().map(DiscoveryBrowser::discovery_port) != Some(discovery_port) {
                     browser = DiscoveryBrowser::bind(discovery_port).ok();
                 }
                 if let Some(browser) = browser.as_ref() {
@@ -1334,27 +1512,19 @@ pub fn spawn_reconnect_loop(app: AppHandle) {
 
             if auto_reconnect {
                 let trust = state.trust.lock_ok().clone();
-                let online: HashSet<String> = state
-                    .sessions
-                    .lock_ok()
-                    .sessions
-                    .keys()
-                    .cloned()
-                    .collect();
+                let online: HashSet<String> =
+                    state.sessions.lock_ok().sessions.keys().cloned().collect();
                 let now = now_ms();
                 last_attempt.retain(|device_id, _| trust.find_by_id(device_id).is_some());
                 for device in &trust.devices {
                     if online.contains(&device.device_id) {
                         continue;
                     }
-                    let addr = discovered
-                        .get(&device.device_id)
-                        .copied()
-                        .or_else(|| {
-                            known
-                                .get(&device.device_id)
-                                .and_then(|text| text.parse::<SocketAddr>().ok())
-                        });
+                    let addr = discovered.get(&device.device_id).copied().or_else(|| {
+                        known
+                            .get(&device.device_id)
+                            .and_then(|text| text.parse::<SocketAddr>().ok())
+                    });
                     let Some(addr) = addr else {
                         continue;
                     };
@@ -1387,4 +1557,79 @@ pub fn emit_toast(app: &AppHandle, kind: &'static str, message: &str) {
             message: message.to_string(),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iface(name: &str, ip: &str) -> LanInterface {
+        LanInterface {
+            name: name.to_string(),
+            ip: ip.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn prefers_physical_wifi_over_virtual_and_route_adapters() {
+        let interfaces = vec![
+            iface("vEthernet (WSL (Hyper-V firewall))", "172.24.16.1"),
+            iface("VMware Network Adapter VMnet8", "192.168.146.1"),
+            iface("Tailscale", "100.101.102.103"),
+            iface("Ethernet", "10.0.0.8"),
+            iface("Wi-Fi", "192.168.1.42"),
+        ];
+        // The default route currently points at the WSL virtual switch.
+        let ranked = rank_lan_ips(&interfaces, Some("172.24.16.1".parse().unwrap()));
+        // Within the virtual group, private-range adapters rank ahead of the
+        // carrier-grade-NAT Tailscale overlay; none of them beat real Wi-Fi or
+        // wired adapters.
+        assert_eq!(
+            ranked,
+            vec![
+                "192.168.1.42".parse::<Ipv4Addr>().unwrap(),
+                "10.0.0.8".parse().unwrap(),
+                "172.24.16.1".parse().unwrap(),
+                "192.168.146.1".parse().unwrap(),
+                "100.101.102.103".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn route_match_breaks_ties_between_equivalent_adapters() {
+        let interfaces = vec![
+            iface("Ethernet", "192.168.1.10"),
+            iface("Ethernet 2", "192.168.1.11"),
+        ];
+        let ranked = rank_lan_ips(&interfaces, Some("192.168.1.11".parse().unwrap()));
+        assert_eq!(
+            ranked,
+            vec![
+                "192.168.1.11".parse::<Ipv4Addr>().unwrap(),
+                "192.168.1.10".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn drops_unusable_addresses_and_deduplicates() {
+        let interfaces = vec![
+            iface("Ethernet", "127.0.0.1"),
+            iface("Ethernet 2", "169.254.10.3"),
+            iface("Ethernet 3", "0.0.0.0"),
+            iface("Ethernet 4", "224.0.0.1"),
+            iface("Ethernet 5", "192.168.0.7"),
+            iface("Wi-Fi", "192.168.0.7"),
+        ];
+        let ranked = rank_lan_ips(&interfaces, None);
+        assert_eq!(ranked, vec!["192.168.0.7".parse::<Ipv4Addr>().unwrap()]);
+    }
+
+    #[test]
+    fn lan_addrs_always_returns_at_least_one_candidate() {
+        let addrs = lan_addrs(47825);
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|addr| addr.port() == 47825));
+    }
 }

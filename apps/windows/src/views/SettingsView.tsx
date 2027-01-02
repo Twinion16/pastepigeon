@@ -33,10 +33,17 @@ export function SettingsView({
   const [received, setReceived] = useState<ReceivedFileDto[]>([]);
   const [receivedLoading, setReceivedLoading] = useState(true);
   const [receivedError, setReceivedError] = useState<string | null>(null);
+  const [webPortDraft, setWebPortDraft] = useState(String(status.settings.web_port));
+  const [webPortError, setWebPortError] = useState<string | null>(null);
 
   useEffect(() => {
     setName(status.device_name);
   }, [status.device_name]);
+
+  useEffect(() => {
+    setWebPortDraft(String(status.settings.web_port));
+    setWebPortError(null);
+  }, [status.settings.web_port]);
 
   const loadReceived = useCallback(async () => {
     setReceivedLoading(true);
@@ -138,6 +145,25 @@ export function SettingsView({
     } catch (e) {
       onError(errorText(e));
     }
+  };
+
+  const commitWebPort = async () => {
+    const trimmed = webPortDraft.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setWebPortError("Web port must be 0 (disabled) or between 1024 and 65535.");
+      return;
+    }
+    const port = Number(trimmed);
+    if (!Number.isSafeInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) {
+      setWebPortError("Web port must be 0 (disabled) or between 1024 and 65535.");
+      return;
+    }
+    setWebPortError(null);
+    if (port === status.settings.web_port) {
+      setWebPortDraft(String(port));
+      return;
+    }
+    await setWebPort(port);
   };
 
   const setAutostart = async (enabled: boolean) => {
@@ -439,19 +465,61 @@ export function SettingsView({
               type="number"
               min={0}
               max={65535}
-              value={status.settings.web_port}
+              value={webPortDraft}
+              aria-invalid={webPortError ? true : undefined}
               onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v)) void setWebPort(v);
+                setWebPortDraft(e.target.value);
+                setWebPortError(null);
+              }}
+              onBlur={() => void commitWebPort()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitWebPort();
+                } else if (e.key === "Escape") {
+                  setWebPortDraft(String(status.settings.web_port));
+                  setWebPortError(null);
+                }
               }}
             />
           </label>
+          {webPortError && (
+            <p className="muted small danger" role="alert">
+              {webPortError}
+            </p>
+          )}
           <p className="muted small">
-            Web address: <span className="mono">{status.web_url ?? "not running"}</span>
+            <strong>Web address{status.web_urls.length > 1 ? "es" : ""}:</strong>{" "}
+            {status.web_urls.length > 0 ? (
+              status.web_urls.map((url, index) => (
+                <span key={url}>
+                  {index > 0 ? " · " : ""}
+                  <span className="mono">{url}</span>
+                  {index === 0 && status.web_urls.length > 1 ? " (recommended)" : ""}
+                </span>
+              ))
+            ) : (
+              <span className="mono">not running</span>
+            )}
             {status.web_error ? <span className="danger"> — {status.web_error}</span> : null}
           </p>
           <p className="muted small">
-            Security note: on plain HTTP the browser cannot guarantee the page JavaScript was not modified by an active attacker on the local network. Only use it on trusted Wi-Fi and confirm the 6-digit code on this PC.
+            If a phone can&rsquo;t open the page, allow PastePigeon through Windows Firewall on TCP
+            47823 (device sync) and TCP 47825 (web page), and make sure both devices are on the
+            same Wi-Fi. Guest networks and AP isolation block device-to-device traffic.
+          </p>
+          <p className="muted small">
+            Browser limits: the page must stay open while you use it — there is no background
+            sync. Phone browsers can&rsquo;t read their own clipboard automatically, so paste
+            copied text into the page to send it. Received text lives only in the tab&rsquo;s
+            memory; received files are saved to the browser&rsquo;s Downloads folder.
+          </p>
+          <p className="muted small">
+            Security note: on plain HTTP the browser cannot guarantee the page JavaScript was not
+            modified by an active attacker on the local network. Only use it on trusted Wi-Fi and
+            confirm the 6-digit code on this PC. The browser&rsquo;s identity and pairing trust are
+            kept in this page&rsquo;s localStorage and in this PC&rsquo;s trust store until you
+            forget the browser in Devices.
           </p>
         </div>
       </section>

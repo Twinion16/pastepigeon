@@ -164,7 +164,14 @@ mod imp {
             .try_into()
             .map_err(|_| "startup command is too long".to_string())?;
         let status = unsafe {
-            RegSetValueExW(key.0, name_w.as_ptr(), 0, REG_SZ, data.as_ptr().cast::<u8>(), bytes)
+            RegSetValueExW(
+                key.0,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast::<u8>(),
+                bytes,
+            )
         };
         if status == ERROR_SUCCESS {
             Ok(())
@@ -241,7 +248,10 @@ mod tests {
         let command = r#""C:\Tools\PastePigeon\pastepigeon.exe" --hidden"#;
         assert!(imp::read_run_value(&name).unwrap().is_none());
         imp::write_run_value(&name, command).unwrap();
-        assert_eq!(imp::read_run_value(&name).unwrap().as_deref(), Some(command));
+        assert_eq!(
+            imp::read_run_value(&name).unwrap().as_deref(),
+            Some(command)
+        );
         imp::write_run_value(&name, r#""D:\Moved\pastepigeon.exe" --hidden"#).unwrap();
         assert_eq!(
             imp::read_run_value(&name).unwrap().as_deref(),

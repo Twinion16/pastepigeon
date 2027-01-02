@@ -231,6 +231,9 @@ function WelcomeScreen({ snapshot, client }: { snapshot: PigeonSnapshot; client:
         <Note>
           Both devices must be on the same Wi-Fi. The connection is end-to-end
           encrypted; the PC shows a 6-digit code you compare before trusting.
+          Keep this page open while you use it — nothing syncs in the background,
+          and the PC remembers this browser as a trusted device until you forget
+          it there.
         </Note>
       </section>
       {host ? (
@@ -479,7 +482,7 @@ function ConnectedScreen({ snapshot, client }: { snapshot: PigeonSnapshot; clien
           className="input textarea"
           value={text}
           rows={4}
-          maxLength={256 * 1024}
+          maxLength={64 * 1024}
           placeholder="Paste or type here…"
           onChange={(event) => setText(event.target.value)}
           disabled={!snapshot.canSendText}
@@ -497,7 +500,10 @@ function ConnectedScreen({ snapshot, client }: { snapshot: PigeonSnapshot; clien
         {!snapshot.canSendText ? (
           <p className="hint">Reconnect to send text.</p>
         ) : (
-          <p className="hint">Up to 64 KiB of text. Longer text is refused by the protocol.</p>
+          <p className="hint">
+            Phone browsers can&rsquo;t read your clipboard automatically — copy on your phone,
+            paste here, then tap Send. Up to 64 KiB of text.
+          </p>
         )}
       </SectionCard>
 
@@ -549,7 +555,11 @@ function ConnectedScreen({ snapshot, client }: { snapshot: PigeonSnapshot; clien
         )}
       </SectionCard>
 
-      <SectionCard title="From your PC" icon={<ComputerIcon className="card-icon" />}>
+      <SectionCard
+        title="From your PC"
+        icon={<ComputerIcon className="card-icon" />}
+        hint="Received text lives only in this tab's memory and disappears when you close the page. Files you save from the PC go to your browser's Downloads folder."
+      >
         {snapshot.clipboard.length === 0 ? (
           <p className="empty">Clipboard items the PC sends will appear here.</p>
         ) : (
@@ -626,9 +636,10 @@ function ConnectedScreen({ snapshot, client }: { snapshot: PigeonSnapshot; clien
 
       <Note>
         This browser is <strong>{snapshot.deviceName}</strong> ·{" "}
-        <span className="mono">{snapshot.deviceId}</span>. Clipboard text and
-        files on this page disappear when you close the tab; only the pairing
-        trust is remembered on the PC.
+        <span className="mono">{snapshot.deviceId}</span>. The PC remembers this
+        browser as a trusted device until you forget it there. Received clipboard
+        text stays in this tab&rsquo;s memory only; files you save go to your
+        browser&rsquo;s Downloads folder. Keep this page open while you use it.
       </Note>
     </>
   );

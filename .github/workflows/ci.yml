@@ -74,6 +74,10 @@ jobs:
         run: npm ci
         working-directory: apps/web
 
+      - name: Web client unit tests
+        run: npm test
+        working-directory: apps/web
+
       - name: Build web client (embedded by desktop app)
         run: npm run build
         working-directory: apps/web
@@ -84,8 +88,19 @@ jobs:
       - name: Type-check and build frontend
         run: npm run build
 
+      - name: Build headless CLI node (for web interop tests)
+        run: cargo build -p pigeon-cli
+        working-directory: ${{ github.workspace }}
+
+      - name: Web client <-> real CLI interop tests
+        run: npm run test:interop
+        working-directory: apps/web
+
       - name: Clippy backend (deny warnings)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Backend unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build app backend
         run: cargo build --manifest-path src-tauri/Cargo.toml

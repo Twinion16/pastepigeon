@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { HistoryDto, ReceivedFileDto, StatusDto } from "./types";
+import type { HistoryDto, ReceivedFileDto, StatusDto, ThemePref } from "./types";
 
 export async function getStatus(): Promise<StatusDto> {
   return invoke<StatusDto>("get_status");
@@ -29,6 +29,10 @@ export async function setSettings(
 
 export async function setSyncPaused(paused: boolean): Promise<StatusDto> {
   return invoke<StatusDto>("set_sync_paused", { paused });
+}
+
+export async function setTheme(theme: ThemePref): Promise<StatusDto> {
+  return invoke<StatusDto>("set_theme", { theme });
 }
 
 export async function setAutoReconnect(enabled: boolean): Promise<StatusDto> {

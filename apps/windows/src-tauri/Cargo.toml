@@ -1,6 +1,6 @@
 [package]
 name = "pastepigeon"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 description = "PastePigeon desktop app for Windows"
 authors = ["Twinion16 and PastePigeon contributors"]
 license = "MIT"
@@ -33,6 +33,10 @@ base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+if-addrs = "0.16"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

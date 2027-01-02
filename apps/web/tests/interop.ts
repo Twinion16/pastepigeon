@@ -18,6 +18,7 @@ import {
   assertEqual,
   makeFakeObjectUrls,
   makeTempDir,
+  pigeonBin,
   removeDir,
   sleep,
   startPairingHost,
@@ -439,7 +440,7 @@ async function runScenario(name: string, fn: () => Promise<void>): Promise<boole
 }
 
 async function main(): Promise<void> {
-  console.log(`pigeon binary: ${process.env.PIGEON_BIN ?? "target/debug/pigeon.exe"}`);
+  console.log(`pigeon binary: ${pigeonBin()}`);
   let failures = 0;
 
   failures += !(await runScenario("invalid pairing fragment", testInvalidFragment)) ? 1 : 0;

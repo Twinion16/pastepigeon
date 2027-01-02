@@ -5,6 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PastePigeon — local clipboard & file sharing</title>
   <meta name="description" content="Open-source, local-first clipboard and file sharing for your own devices. End-to-end encrypted. No cloud relay.">
+  <link rel="canonical" href="https://pastepigeon.vercel.app/">
+  <meta name="theme-color" content="#2f7d66">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="PastePigeon">
+  <meta property="og:title" content="PastePigeon — one clipboard, all your devices">
+  <meta property="og:description" content="Open-source, local-first clipboard and file sharing. End-to-end encrypted over your LAN, no cloud relay, no account. Scan a QR code and pair your phone from its browser.">
+  <meta property="og:url" content="https://pastepigeon.vercel.app/">
+  <meta property="og:image" content="https://pastepigeon.vercel.app/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="PastePigeon: one clipboard for your own devices. Open source, local-first, end-to-end encrypted.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="PastePigeon — one clipboard, all your devices">
+  <meta name="twitter:description" content="Open-source, local-first clipboard and file sharing over your LAN. End-to-end encrypted, no cloud relay, no account.">
+  <meta name="twitter:image" content="https://pastepigeon.vercel.app/og-image.png">
+  <meta name="twitter:image:alt" content="PastePigeon: one clipboard for your own devices. Open source, local-first, end-to-end encrypted.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
@@ -103,16 +121,18 @@
             <li>Clipboard text and files are end-to-end encrypted between paired devices.</li>
             <li>Pairing pins the PC's key and requires a 6-digit code on both screens.</li>
             <li>No cloud clipboard, no account, no analytics in the core protocol.</li>
+            <li>The LAN web bridge rejects foreign <span class="mono">Origin</span>/<span class="mono">Host</span> headers and rate-limits connections per IP.</li>
             <li>Sensitive-content guard can block likely secrets before sync (best effort).</li>
           </ul>
         </div>
         <div class="safety-card muted-card">
           <h3>What to know</h3>
           <ul>
-            <li>The phone web client works on the same local network and the page must stay open.</li>
-            <li>The web page is served over plain HTTP on your LAN; the data inside it is still E2E encrypted, but only use trusted Wi‑Fi.</li>
-            <li>Auto-sync needs clipboard/read access on the device running PastePigeon.</li>
-            <li>Current release is a Windows-first alpha; Android is in progress.</li>
+            <li>The phone web client is LAN-only: both devices on the same Wi‑Fi, the page stays open, and there is no background sync.</li>
+            <li>That page is served over plain <span class="mono">http://</span> on your LAN. Data inside it is still E2E encrypted, but the browser can't guarantee the page JavaScript wasn't tampered with by an active LAN attacker — use trusted Wi‑Fi only and compare the 6-digit code.</li>
+            <li>Phone browsers can't read their clipboard automatically: paste copied text into the page to send. Received text lives only in the tab's memory; files go to the browser's Downloads folder.</li>
+            <li>Auto-sync needs clipboard access on the device running PastePigeon. Android 10+ restricts background clipboard reads, so the Android app is an in-progress scaffold.</li>
+            <li>Pre-release builds are unsigned and have not been independently audited; the Windows app is the primary target today.</li>
           </ul>
         </div>
       </div>
@@ -120,16 +140,47 @@
 
     <section class="wrap download" id="download">
       <div class="download-card">
-        <div>
-          <p class="eyebrow">Get PastePigeon</p>
-          <h2>Download the Windows alpha</h2>
-          <p class="lede small">Portable exe, installer, and CLI binaries. Pre-release builds may change.</p>
+        <div class="download-head">
+          <div>
+            <p class="eyebrow">Get PastePigeon</p>
+            <h2>Download the Windows alpha</h2>
+            <p class="lede small">Windows app, headless CLI for Windows and Linux, and SHA-256 checksums. Unsigned pre-release builds may change — verify checksums before running.</p>
+          </div>
+          <a id="download-all" class="btn ghost" href="https://github.com/Twinion16/pastepigeon/releases">All releases</a>
         </div>
-        <div class="download-actions">
-          <a id="download-portable" class="btn primary" href="https://github.com/Twinion16/pastepigeon/releases">Portable .exe</a>
-          <a id="download-setup" class="btn ghost" href="https://github.com/Twinion16/pastepigeon/releases">Installer</a>
-          <a id="download-all" class="btn ghost" href="https://github.com/Twinion16/pastepigeon/releases">All assets</a>
+        <div class="asset-grid" aria-label="Latest release downloads">
+          <a id="download-setup" class="asset-card" href="https://github.com/Twinion16/pastepigeon/releases">
+            <span class="asset-kind">Windows app · Installer</span>
+            <strong>PastePigeon setup</strong>
+            <span class="asset-file mono" id="file-setup">PastePigeon-Windows-x64-setup.exe</span>
+            <span class="asset-meta">Per-user installer with tray app · WebView2 runtime required</span>
+          </a>
+          <a id="download-portable" class="asset-card" href="https://github.com/Twinion16/pastepigeon/releases">
+            <span class="asset-kind">Windows app · Portable</span>
+            <strong>Portable executable</strong>
+            <span class="asset-file mono" id="file-portable">PastePigeon-Windows-x64-portable.exe</span>
+            <span class="asset-meta">Single exe, no installer</span>
+          </a>
+          <a id="download-cli-windows" class="asset-card" href="https://github.com/Twinion16/pastepigeon/releases">
+            <span class="asset-kind">CLI · Windows x64</span>
+            <strong>pigeon for Windows</strong>
+            <span class="asset-file mono" id="file-cli-windows">pigeon-cli-Windows-x64.exe</span>
+            <span class="asset-meta">Headless node: host, join, send, send-file, discover</span>
+          </a>
+          <a id="download-cli-linux" class="asset-card" href="https://github.com/Twinion16/pastepigeon/releases">
+            <span class="asset-kind">CLI · Linux x64</span>
+            <strong>pigeon for Linux</strong>
+            <span class="asset-file mono" id="file-cli-linux">pigeon-cli-linux-x64</span>
+            <span class="asset-meta">Same encrypted protocol as the Windows app</span>
+          </a>
+          <a id="download-checksums" class="asset-card" href="https://github.com/Twinion16/pastepigeon/releases">
+            <span class="asset-kind">Integrity</span>
+            <strong>SHA-256 checksums</strong>
+            <span class="asset-file mono" id="file-checksums">SHA256SUMS.txt</span>
+            <span class="asset-meta">Verify with Get-FileHash (PowerShell) or sha256sum (Linux)</span>
+          </a>
         </div>
+        <p class="download-note">The phone web client is built into the Windows app — no separate download. Buttons resolve the latest GitHub release; if the GitHub API is unreachable they open the Releases page.</p>
       </div>
     </section>
   </main>
