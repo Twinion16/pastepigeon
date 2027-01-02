@@ -23,6 +23,7 @@ import {
   isTerminalPhase,
   shortId,
 } from "./util";
+import { checkForUpdate, type UpdateInfo } from "./update";
 import { ClipboardView } from "./views/ClipboardView";
 import { DevicesView } from "./views/DevicesView";
 import { PairView } from "./views/PairView";
@@ -96,6 +97,9 @@ export default function App() {
   const [theme, setTheme] = useState<ThemePref>("system");
   const [receivedTick, setReceivedTick] = useState(0);
   const [drag, setDrag] = useState<DragState>(IDLE_DRAG);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
 
   const pushToast = useCallback((toast: ToastPayload) => {
     const id = Date.now() + Math.random();
@@ -118,6 +122,30 @@ export default function App() {
       setFatal(errorText(e));
     }
   }, []);
+
+  const runUpdateCheck = useCallback(async (quiet: boolean) => {
+    if (!status?.version) return;
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const info = await checkForUpdate(status.version);
+      setUpdateInfo(info);
+      if (!quiet) {
+        pushToast({
+          kind: info.hasUpdate ? "info" : "success",
+          message: info.hasUpdate
+            ? `Update available: v${info.latest} (you have v${info.current}).`
+            : `PastePigeon is up to date (v${info.current}).`,
+        });
+      }
+    } catch (e) {
+      const message = errorText(e);
+      setUpdateError(message);
+      if (!quiet) pushToast({ kind: "warning", message: `Couldn't check for updates: ${message}` });
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, [pushToast, status?.version]);
 
   /* ------------------------------------------------------------ theme */
 
@@ -180,6 +208,13 @@ export default function App() {
   const dismissTransfer = useCallback((key: string) => {
     setTransfers((prev) => prev.filter((t) => t.key !== key));
   }, []);
+
+  const didAutoUpdateCheck = useRef(false);
+  useEffect(() => {
+    if (!status?.version || didAutoUpdateCheck.current) return;
+    didAutoUpdateCheck.current = true;
+    void runUpdateCheck(true);
+  }, [runUpdateCheck, status?.version]);
 
   /* ------------------------------------------- backend events + polling */
 
@@ -588,6 +623,15 @@ export default function App() {
             <p>{meta.subtitle}</p>
           </div>
           <div className="page-actions">
+            {updateInfo?.hasUpdate && (
+              <button
+                className="button ghost update-available-btn"
+                onClick={() => setView("settings")}
+                title={`Update available: v${updateInfo.latest}`}
+              >
+                <Icon name="download" size={15} /> <span>Update v{updateInfo.latest}</span>
+              </button>
+            )}
             <button
               className="button ghost cmd-hint"
               onClick={() => setPaletteOpen(true)}
@@ -646,6 +690,10 @@ export default function App() {
             theme={theme}
             onThemeChange={(next) => void changeTheme(next)}
             receivedTick={receivedTick}
+            updateInfo={updateInfo}
+            updateError={updateError}
+            updateChecking={updateChecking}
+            onCheckForUpdates={() => void runUpdateCheck(false)}
           />
         )}
       </main>

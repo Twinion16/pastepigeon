@@ -725,6 +725,7 @@ kbd {
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
+  text-decoration: none;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
   transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s,
@@ -2634,6 +2635,64 @@ input[type="radio"] {
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+}
+
+.about-update {
+  width: 100%;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.about-update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.about-update-head strong {
+  font-size: 13px;
+}
+.update-available {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+}
+.update-available p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.update-link {
+  align-self: flex-start;
+  color: var(--accent);
+  text-decoration: none;
+}
+.update-link:hover {
+  text-decoration: underline;
+}
+.update-available-btn {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.update-available-btn:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-soft);
+  filter: brightness(0.98);
 }
 
 /* ---------------------------------------------------------------- progress */

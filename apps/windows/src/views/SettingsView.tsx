@@ -4,6 +4,8 @@ import { Icon } from "../icons";
 import type { ReceivedFileDto, StatusDto, ThemePref, ToastPayload } from "../types";
 import { Switch } from "../ui";
 import { errorText, formatBytes, relativeTime } from "../util";
+import type { UpdateInfo } from "../update";
+import { LATEST_RELEASE_URL } from "../update";
 
 const THEME_OPTIONS: Array<{ key: ThemePref; label: string; hint: string; icon: string }> = [
   { key: "system", label: "System", hint: "Match Windows", icon: "monitor" },
@@ -19,6 +21,10 @@ export function SettingsView({
   theme,
   onThemeChange,
   receivedTick,
+  updateInfo,
+  updateError,
+  updateChecking,
+  onCheckForUpdates,
 }: {
   status: StatusDto;
   refresh: () => Promise<void>;
@@ -27,6 +33,10 @@ export function SettingsView({
   theme: ThemePref;
   onThemeChange: (theme: ThemePref) => void;
   receivedTick: number;
+  updateInfo: UpdateInfo | null;
+  updateError: string | null;
+  updateChecking: boolean;
+  onCheckForUpdates: () => void;
 }) {
   const [name, setName] = useState(status.device_name);
   const [savingName, setSavingName] = useState(false);
@@ -649,6 +659,61 @@ export function SettingsView({
           <span className="mini-badge">
             <Icon name="globe" size={12} /> Local-first
           </span>
+        </div>
+        <div className="about-update">
+          <div className="about-update-head">
+            <strong>Updates</strong>
+            <button
+              type="button"
+              className="button ghost small"
+              onClick={onCheckForUpdates}
+              disabled={updateChecking}
+            >
+              <Icon name="refresh" size={14} className={updateChecking ? "spin" : undefined} />
+              {updateChecking ? "Checking…" : "Check for updates"}
+            </button>
+          </div>
+          {updateInfo ? (
+            updateInfo.hasUpdate ? (
+              <div className="update-available" role="status">
+                <p>
+                  <strong>v{updateInfo.latest}</strong> is available (you have v{updateInfo.current}).
+                  Download and install the update manually — in-app auto-install isn&apos;t enabled for
+                  these unsigned preview builds.
+                </p>
+                <div className="update-actions">
+                  {updateInfo.setupUrl && (
+                    <a className="button primary small" href={updateInfo.setupUrl} target="_blank" rel="noreferrer">
+                      <Icon name="download" size={14} /> Download installer
+                    </a>
+                  )}
+                  {updateInfo.portableUrl && (
+                    <a className="button small" href={updateInfo.portableUrl} target="_blank" rel="noreferrer">
+                      <Icon name="download" size={14} /> Portable exe
+                    </a>
+                  )}
+                  <a className="button ghost small" href={updateInfo.url} target="_blank" rel="noreferrer">
+                    <Icon name="external" size={14} /> Release notes
+                  </a>
+                </div>
+              </div>
+            ) : (
+              <p className="muted small" role="status">
+                You&apos;re up to date (v{updateInfo.current}). Last checked{" "}
+                {new Date(updateInfo.checkedAt).toLocaleTimeString()}.
+              </p>
+            )
+          ) : (
+            <p className="muted small">
+              Checks the latest GitHub release. No auto-install.
+              {updateError ? <span className="danger"> {updateError}</span> : null}
+            </p>
+          )}
+          {!updateInfo && (
+            <a className="muted small update-link" href={LATEST_RELEASE_URL} target="_blank" rel="noreferrer">
+              Open releases page
+            </a>
+          )}
         </div>
       </section>
     </div>
