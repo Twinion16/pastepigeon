@@ -97,3 +97,34 @@ export interface HistoryUiFilter {
   source: "all" | "local" | "remote" | "pinned" | "favorites";
   collection: string | null;
 }
+
+/* ------------------------------------------------------ file transfer UI */
+
+export type TransferPhase =
+  | "offering"
+  | "transferring"
+  | "verifying"
+  | "done"
+  | "failed"
+  | "declined";
+
+/** Mirrors `TransferProgressEvent` in `src-tauri/src/dto.rs`. */
+export interface TransferProgressEvent {
+  peer_id: string;
+  peer_name: string;
+  direction: "send" | "receive";
+  transfer_id: string;
+  file_name: string;
+  bytes_done: number;
+  bytes_total: number;
+  phase: TransferPhase;
+}
+
+/** One file in the received folder (`list_received_files`). */
+export interface ReceivedFileDto {
+  name: string;
+  size: number;
+  modified_at_ms: number;
+}
+
+export type ThemePref = "system" | "light" | "dark";

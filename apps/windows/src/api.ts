@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { HistoryDto, StatusDto } from "./types";
+import type { HistoryDto, ReceivedFileDto, StatusDto } from "./types";
 
 export async function getStatus(): Promise<StatusDto> {
   return invoke<StatusDto>("get_status");
@@ -87,6 +87,16 @@ export async function sendText(text: string): Promise<number> {
 
 export async function sendFile(deviceId: string, path: string): Promise<void> {
   return invoke<void>("send_file", { deviceId, path });
+}
+
+/** Re-send an existing history entry to connected devices (no new entry). */
+export async function sendHistoryItem(id: string): Promise<number> {
+  return invoke<number>("send_history_item", { id });
+}
+
+/** Verified files currently in the received folder, newest first. */
+export async function listReceivedFiles(): Promise<ReceivedFileDto[]> {
+  return invoke<ReceivedFileDto[]>("list_received_files");
 }
 
 export async function openReceivedFolder(): Promise<void> {

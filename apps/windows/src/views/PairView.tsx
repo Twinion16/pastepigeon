@@ -1,0 +1,249 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as api from "../api";
+import { Icon } from "../icons";
+import type { PairingInfoDto, StatusDto } from "../types";
+import { ProgressBar } from "../ui";
+import { countdown, errorText } from "../util";
+
+function PairingQrCard({
+  pairing,
+  onClose,
+  onExpired,
+}: {
+  pairing: PairingInfoDto;
+  onClose: () => void;
+  onExpired: () => void;
+}) {
+  const expiresAt = useMemo(
+    () => Date.now() + pairing.expires_in_ms,
+    [pairing.uri, pairing.expires_in_ms],
+  );
+  const [now, setNow] = useState(Date.now());
+  const [copied, setCopied] = useState(false);
+  const firedExpired = useRef(false);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const remaining = Math.max(0, expiresAt - now);
+  useEffect(() => {
+    if (remaining === 0 && !firedExpired.current) {
+      firedExpired.current = true;
+      onExpired();
+    }
+  }, [remaining, onExpired]);
+
+  const copyUri = async () => {
+    try {
+      // Use the native clipboard command so the copy also works without
+      // browser clipboard permissions and is not captured into history.
+      await api.copyText(pairing.uri);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      /* the URI stays selectable below if the clipboard is busy */
+    }
+  };
+
+  if (remaining === 0) {
+    return (
+      <div className="pair-card expired">
+        <div className="pair-expired-art" aria-hidden="true">
+          <Icon name="clock" size={26} />
+        </div>
+        <h3>This pairing window has closed</h3>
+        <p>Open a new pairing window to get a fresh one-time link.</p>
+        <button className="button primary" onClick={onClose}>
+          <Icon name="pair" size={16} /> Open a new window
+        </button>
+      </div>
+    );
+  }
+
+  const expiringSoon = remaining < 30_000;
+
+  return (
+    <div className="pair-card">
+      <div className="pair-qr">
+        <img
+          src={`data:image/svg+xml;utf8,${encodeURIComponent(pairing.qr_svg)}`}
+          alt="Pairing QR code"
+          width={236}
+          height={236}
+        />
+      </div>
+      <div className="pair-details">
+        <span className="eyebrow">
+          <Icon name="zap" size={12} /> Pairing window open
+        </span>
+        <h3>Scan this code with the PastePigeon app</h3>
+        <p>
+          On the other device choose <strong>Join with pairing link</strong> and scan the QR code,
+          or paste the link. Only one device can use this link, and it expires in{" "}
+          <strong className="mono">{countdown(remaining)}</strong>.
+        </p>
+        <div className="pair-timer">
+          <ProgressBar
+            value={remaining}
+            max={Math.max(1, pairing.expires_in_ms)}
+            tone={expiringSoon ? "warning" : "accent"}
+          />
+          <div className="pair-timer-meta">
+            <span>One-time link</span>
+            <strong className={`mono ${expiringSoon ? "warn-text" : ""}`}>
+              {countdown(remaining)}
+            </strong>
+          </div>
+        </div>
+        <div className="uri-box">
+          <code>{pairing.uri}</code>
+        </div>
+        <div className="pair-actions">
+          <button className="button primary" onClick={() => void copyUri()}>
+            {copied ? <Icon name="check" size={16} /> : <Icon name="copy" size={16} />}
+            {copied ? "Copied" : "Copy pairing link"}
+          </button>
+          <button className="button ghost" onClick={onClose}>
+            Close window
+          </button>
+        </div>
+        <div className="pair-note">
+          <Icon name="shield" size={17} />
+          <span>
+            Both screens show a 6-digit code after connecting. Approve only when the codes match
+            exactly. Clipboard content is end-to-end encrypted and never sent through a server.
+          </span>
+        </div>
+        <p className="muted small">
+          Listening at <span className="mono">{pairing.host}</span> — devices must be on the same
+          local network (or reachable VPN).
+        </p>
+      </div>
+    </div>
+  );
+}
+
+const STEPS = [
+  {
+    title: "Open a pairing window",
+    text: "A one-time QR code and link appear on this screen.",
+    icon: "zap",
+  },
+  {
+    title: "Scan from the other device",
+    text: "The other device connects directly over your local network.",
+    icon: "smartphone",
+  },
+  {
+    title: "Compare the 6-digit code",
+    text: "Approve on both devices only if the codes are identical.",
+    icon: "shield",
+  },
+  {
+    title: "Copy once, paste anywhere",
+    text: "Copied text syncs automatically to trusted devices with clipboard sync on.",
+    icon: "sparkles",
+  },
+];
+
+export function PairView({
+  status,
+  refresh,
+  onError,
+}: {
+  status: StatusDto;
+  refresh: () => Promise<void>;
+  onError: (message: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [ttl, setTtl] = useState(300);
+
+  const open = async () => {
+    setBusy(true);
+    try {
+      await api.openPairing(ttl);
+      await refresh();
+    } catch (e) {
+      onError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const close = async () => {
+    setBusy(true);
+    try {
+      await api.closePairing();
+      await refresh();
+    } catch (e) {
+      onError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="view">
+      {status.listen_error && (
+        <div className="banner warning" role="alert">
+          <Icon name="wifi" size={18} />
+          <div>
+            <strong>Not listening for connections.</strong> {status.listen_error}
+          </div>
+        </div>
+      )}
+      {status.pairing ? (
+        <PairingQrCard
+          pairing={status.pairing}
+          onClose={() => void close()}
+          onExpired={() => void refresh()}
+        />
+      ) : (
+        <div className="pair-intro">
+          <div className="pair-intro-art" aria-hidden="true">
+            <Icon name="shield" size={28} />
+          </div>
+          <span className="eyebrow">Pairing</span>
+          <h2>Pair another device</h2>
+          <p>
+            Open a short-lived pairing window on this PC, then scan the QR code from PastePigeon on
+            your phone or enter the link on another computer. The link is single-use and pins this
+            PC&apos;s encryption key.
+          </p>
+          <div className="pair-controls">
+            <label className="field inline">
+              <span>Window length</span>
+              <select
+                value={ttl}
+                onChange={(e) => setTtl(Number(e.target.value))}
+              >
+                <option value={120}>2 minutes</option>
+                <option value={300}>5 minutes</option>
+                <option value={600}>10 minutes</option>
+              </select>
+            </label>
+            <button
+              className="button primary large"
+              disabled={busy || !!status.listen_error}
+              onClick={() => void open()}
+            >
+              <Icon name="pair" size={18} /> {busy ? "Opening…" : "Open pairing window"}
+            </button>
+          </div>
+          <div className="steps">
+            {STEPS.map((step, index) => (
+              <div className="step" key={step.title}>
+                <span className="step-num">{index + 1}</span>
+                <div>
+                  <strong>{step.title}</strong>
+                  <p>{step.text}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
