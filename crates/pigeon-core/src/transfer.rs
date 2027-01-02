@@ -306,6 +306,20 @@ impl FileReceiver {
         self.active.as_ref().map(|a| a.transfer_id.as_str())
     }
 
+    /// Snapshot of the incoming transfer currently being written, if any:
+    /// `(transfer_id, sanitised file name, bytes received so far, offered size)`.
+    /// Intended for progress reporting; the temporary path is never exposed.
+    pub fn active_progress(&self) -> Option<(&str, &str, u64, u64)> {
+        self.active.as_ref().map(|active| {
+            (
+                active.transfer_id.as_str(),
+                active.name.as_str(),
+                active.received,
+                active.size,
+            )
+        })
+    }
+
     /// Accept or reject an offer; returns the `file_response` to send back.
     ///
     /// All checks (permission, active transfer, size cap, malformed metadata,
@@ -658,6 +672,78 @@ mod tests {
         };
         assert!(ok);
         assert_eq!(fs::read(saved.unwrap()).unwrap(), b"");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_progress_tracks_received_bytes_and_clears_after_completion() {
+        let root = temp_dir("progress");
+        let source = root.join("clip name.bin");
+        let data: Vec<u8> = (0..(FILE_CHUNK_BYTES + 500))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&source, &data).unwrap();
+        let mut outgoing = OutgoingFile::open(&source).unwrap();
+        let mut receiver = FileReceiver::new(root.join("saved"));
+        assert!(receiver.active_progress().is_none());
+
+        let offer = offer_from(&outgoing);
+        assert!(matches!(
+            receiver.handle_offer(&offer, true),
+            WireMessage::FileResponse { accepted: true, .. }
+        ));
+        let (id, name, received, size) = receiver
+            .active_progress()
+            .map(|(id, name, received, size)| (id.to_string(), name.to_string(), received, size))
+            .unwrap();
+        assert_eq!(id, offer.transfer_id);
+        assert_eq!(name, "clip name.bin");
+        assert_eq!((received, size), (0, data.len() as u64));
+
+        // A second offer is rejected while one is active, leaving the
+        // snapshot untouched.
+        let busy = FileOffer {
+            transfer_id: "1".repeat(32),
+            ..offer.clone()
+        };
+        assert!(matches!(
+            receiver.handle_offer(&busy, true),
+            WireMessage::FileResponse {
+                accepted: false,
+                ..
+            }
+        ));
+        assert_eq!(receiver.active_progress().unwrap().0, id);
+
+        let full = FILE_CHUNK_BYTES as u64;
+        let mut saw_first_chunk = false;
+        while let Some(chunk) = outgoing.next_chunk().unwrap() {
+            let WireMessage::FileChunk {
+                transfer_id,
+                index,
+                data: encoded,
+            } = chunk
+            else {
+                panic!("expected file_chunk");
+            };
+            assert!(receiver
+                .handle_chunk(&transfer_id, index, &encoded)
+                .is_none());
+            let (_, _, received, size) = receiver.active_progress().unwrap();
+            assert_eq!(received, outgoing.bytes_sent());
+            assert_eq!(size, data.len() as u64);
+            if !saw_first_chunk {
+                assert_eq!(received, full);
+                saw_first_chunk = true;
+            }
+        }
+        assert_eq!(receiver.active_progress().unwrap().2, data.len() as u64);
+
+        // Completion consumes the active transfer and clears the snapshot.
+        let (result, saved) = receiver.handle_complete(&offer.transfer_id);
+        assert!(matches!(result, WireMessage::FileResult { ok: true, .. }));
+        assert!(saved.is_some());
+        assert!(receiver.active_progress().is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
