@@ -127,6 +127,7 @@ pub fn parse_platform(value: &str) -> Platform {
         "ios" => Platform::Ios,
         "macos" => Platform::Macos,
         "linux" => Platform::Linux,
+        "web" => Platform::Web,
         _ => Platform::Unknown,
     }
 }
@@ -818,5 +819,13 @@ mod tests {
         guest.session.send(&WireMessage::Ping { nonce: 1 }).unwrap();
         guest.session.send(&WireMessage::Ping { nonce: 2 }).unwrap();
         host_thread.join().unwrap();
+    }
+
+    #[test]
+    fn parse_platform_maps_web() {
+        assert_eq!(parse_platform("web"), Platform::Web);
+        assert_eq!(parse_platform("windows"), Platform::Windows);
+        assert_eq!(parse_platform("something-else"), Platform::Unknown);
+        assert_eq!(Platform::Web.as_str(), "web");
     }
 }

@@ -16,10 +16,14 @@ export async function updateProfile(name: string): Promise<StatusDto> {
 export async function setSettings(
   sensitivePolicy: "block" | "allow",
   retentionDays: number,
+  webEnabled?: boolean,
+  webPort?: number,
 ): Promise<StatusDto> {
   return invoke<StatusDto>("set_settings", {
     sensitivePolicy,
     retentionDays,
+    webEnabled: webEnabled ?? null,
+    webPort: webPort ?? null,
   });
 }
 

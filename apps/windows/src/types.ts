@@ -27,6 +27,8 @@ export interface PeerDto {
 export interface PairingInfoDto {
   uri: string;
   qr_svg: string;
+  web_url: string | null;
+  web_qr_svg: string | null;
   host: string;
   expires_in_ms: number;
   name: string;
@@ -40,6 +42,8 @@ export interface SettingsDto {
   auto_reconnect: boolean;
   lan_discovery: boolean;
   autostart: boolean;
+  web_enabled: boolean;
+  web_port: number;
 }
 
 export interface StatusDto {
@@ -56,6 +60,8 @@ export interface StatusDto {
   settings: SettingsDto;
   data_dir: string;
   received_dir: string;
+  web_url: string | null;
+  web_error: string | null;
   version: string;
   protocol: string;
 }

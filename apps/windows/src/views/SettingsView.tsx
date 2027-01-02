@@ -121,6 +121,25 @@ export function SettingsView({
     }
   };
 
+  const setWebEnabled = async (enabled: boolean) => {
+    try {
+      await api.setSettings(status.settings.sensitive_policy, status.settings.retention_days, enabled, status.settings.web_port);
+      await refresh();
+      pushToast({ kind: "success", message: enabled ? "Phone web client enabled." : "Phone web client disabled." });
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
+  const setWebPort = async (port: number) => {
+    try {
+      await api.setSettings(status.settings.sensitive_policy, status.settings.retention_days, status.settings.web_enabled, port);
+      await refresh();
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
   const setAutostart = async (enabled: boolean) => {
     try {
       await api.setAutostart(enabled);
@@ -389,6 +408,51 @@ export function SettingsView({
               onChange={() => void setDiscovery(!status.settings.lan_discovery)}
             />
           </label>
+        </div>
+      </section>
+
+      <section className="panel" aria-labelledby="web-title">
+        <div className="panel-head">
+          <div>
+            <h3 id="web-title">Phone web client</h3>
+            <p>
+              Lets a phone connect from its browser on the same Wi-Fi. The page is served by this PC over plain HTTP; clipboard and file data is still end-to-end encrypted inside the page.
+            </p>
+          </div>
+        </div>
+        <div className="permission-list">
+          <label className="toggle-row">
+            <div>
+              <span>Enable phone web client</span>
+              <small>Shows a web QR code in Pair a device. Turn off to disable the local web page.</small>
+            </div>
+            <Switch
+              label="Enable phone web client"
+              checked={status.settings.web_enabled}
+              onChange={() => void setWebEnabled(!status.settings.web_enabled)}
+            />
+          </label>
+          <label className="field inline">
+            <span>Web port</span>
+            <input
+              className="input"
+              type="number"
+              min={0}
+              max={65535}
+              value={status.settings.web_port}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v)) void setWebPort(v);
+              }}
+            />
+          </label>
+          <p className="muted small">
+            Web address: <span className="mono">{status.web_url ?? "not running"}</span>
+            {status.web_error ? <span className="danger"> — {status.web_error}</span> : null}
+          </p>
+          <p className="muted small">
+            Security note: on plain HTTP the browser cannot guarantee the page JavaScript was not modified by an active attacker on the local network. Only use it on trusted Wi-Fi and confirm the 6-digit code on this PC.
+          </p>
         </div>
       </section>
 

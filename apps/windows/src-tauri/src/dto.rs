@@ -63,6 +63,8 @@ pub struct PeerDto {
 pub struct PairingInfoDto {
     pub uri: String,
     pub qr_svg: String,
+    pub web_url: Option<String>,
+    pub web_qr_svg: Option<String>,
     pub host: String,
     pub expires_in_ms: u64,
     pub name: String,
@@ -78,6 +80,8 @@ pub struct SettingsDto {
     pub lan_discovery: bool,
     /// Read from the Windows Run registry key, not from `settings.json`.
     pub autostart: bool,
+    pub web_enabled: bool,
+    pub web_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +100,8 @@ pub struct StatusDto {
     pub data_dir: String,
     /// Folder where verified incoming files are saved.
     pub received_dir: String,
+    pub web_url: Option<String>,
+    pub web_error: Option<String>,
     pub version: String,
     pub protocol: String,
 }

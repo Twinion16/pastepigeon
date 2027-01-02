@@ -19,6 +19,7 @@ pub enum Platform {
     Ios,
     Macos,
     Linux,
+    Web,
     Unknown,
 }
 
@@ -30,6 +31,7 @@ impl Platform {
             Platform::Ios => "ios",
             Platform::Macos => "macos",
             Platform::Linux => "linux",
+            Platform::Web => "web",
             Platform::Unknown => "unknown",
         }
     }

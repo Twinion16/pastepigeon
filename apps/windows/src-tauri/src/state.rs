@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::dto::{DeviceDto, PairingInfoDto, PeerDto, SettingsDto, StatusDto};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 47823;
+pub const DEFAULT_WEB_PORT: u16 = 47825;
 
 /// Lock a mutex, recovering the data if another thread panicked while holding it.
 pub trait LockExt<T> {
@@ -43,6 +44,10 @@ fn default_true() -> bool {
 
 fn default_discovery_port() -> u16 {
     DEFAULT_DISCOVERY_PORT
+}
+
+fn default_web_port() -> u16 {
+    DEFAULT_WEB_PORT
 }
 
 /// User-adjustable settings persisted to `settings.json`.
@@ -71,6 +76,12 @@ pub struct Settings {
     /// UDP port used for LAN discovery probes and announcements (`0` disables).
     #[serde(default = "default_discovery_port")]
     pub discovery_port: u16,
+    /// Serve the phone web client over plain HTTP on the LAN.
+    #[serde(default = "default_true")]
+    pub web_enabled: bool,
+    /// Port for the phone web client (`0` disables).
+    #[serde(default = "default_web_port")]
+    pub web_port: u16,
 }
 
 impl Default for Settings {
@@ -84,6 +95,8 @@ impl Default for Settings {
             known_addrs: BTreeMap::new(),
             lan_discovery: true,
             discovery_port: DEFAULT_DISCOVERY_PORT,
+            web_enabled: true,
+            web_port: DEFAULT_WEB_PORT,
         }
     }
 }
@@ -158,6 +171,8 @@ pub struct ActiveOffer {
     pub offer: PairingOffer,
     pub uri: String,
     pub qr_svg: String,
+    pub web_url: Option<String>,
+    pub web_qr_svg: Option<String>,
 }
 
 /// Commands sent to a live session thread.
@@ -213,6 +228,14 @@ pub struct ListenState {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WebListenState {
+    #[allow(dead_code)]
+    pub local_addr: Option<SocketAddr>,
+    pub url: Option<String>,
+    pub error: Option<String>,
+}
+
 pub struct AppState {
     pub paths: DataPaths,
     pub identity: Mutex<Identity>,
@@ -222,7 +245,8 @@ pub struct AppState {
     pub pairing: Mutex<Option<ActiveOffer>>,
     pub sessions: Mutex<SessionRegistry>,
     pub listen: Mutex<ListenState>,
-    /// Pending SAS prompts: prompt id → channel that receives the user's answer.
+    pub web: Mutex<WebListenState>,
+    /// Pending SAS prompts: prompt id -> channel that receives the user's answer.
     pub pending_pairing: Mutex<HashMap<u64, Sender<bool>>>,
     pub next_prompt_id: AtomicU64,
     pub next_session_id: AtomicU64,
@@ -271,6 +295,7 @@ impl AppState {
             pairing: Mutex::new(None),
             sessions: Mutex::new(SessionRegistry::default()),
             listen: Mutex::new(ListenState::default()),
+            web: Mutex::new(WebListenState::default()),
             pending_pairing: Mutex::new(HashMap::new()),
             next_prompt_id: AtomicU64::new(1),
             next_session_id: AtomicU64::new(1),
@@ -346,6 +371,8 @@ pub fn build_status(state: &AppState) -> StatusDto {
         guard.as_ref().map(|active| PairingInfoDto {
             uri: active.uri.clone(),
             qr_svg: active.qr_svg.clone(),
+            web_url: active.web_url.clone(),
+            web_qr_svg: active.web_qr_svg.clone(),
             host: active.offer.host.to_string(),
             expires_in_ms: active.offer.remaining_ms(now),
             name: active.offer.name.clone(),
@@ -376,6 +403,7 @@ pub fn build_status(state: &AppState) -> StatusDto {
         .map(|device| DeviceDto::from_trusted(device, online.contains(device.device_id.as_str())))
         .collect();
 
+    let web = state.web.lock_ok().clone();
     StatusDto {
         device_id: identity.device_id(),
         device_name: identity.name.clone(),
@@ -395,9 +423,13 @@ pub fn build_status(state: &AppState) -> StatusDto {
             auto_reconnect: settings.auto_reconnect,
             lan_discovery: settings.lan_discovery,
             autostart: crate::autostart::is_enabled(),
+            web_enabled: settings.web_enabled,
+            web_port: settings.web_port,
         },
         data_dir: state.paths.dir.display().to_string(),
         received_dir: state.paths.received_dir().display().to_string(),
+        web_url: web.url,
+        web_error: web.error,
         version: env!("CARGO_PKG_VERSION").to_string(),
         protocol: PROTOCOL_VERSION.to_string(),
     }

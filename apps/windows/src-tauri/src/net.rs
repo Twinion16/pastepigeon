@@ -102,7 +102,7 @@ pub fn spawn_listener(app: AppHandle, listener: TcpListener) {
 /// snapshots of the identity, trust store and pairing offer so the UI never
 /// blocks. Newly paired devices are merged back into the real trust store
 /// only after the handshake succeeded and the pairing offer is still current.
-fn handle_incoming(app: AppHandle, stream: TcpStream) {
+pub(crate) fn handle_incoming(app: AppHandle, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let state = app.state::<AppState>();
     let active = state.active_admissions.fetch_add(1, Ordering::SeqCst);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+﻿import { useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../api";
 import { Icon } from "../icons";
 import type { PairingInfoDto, StatusDto } from "../types";
@@ -19,8 +19,9 @@ function PairingQrCard({
     [pairing.uri, pairing.expires_in_ms],
   );
   const [now, setNow] = useState(Date.now());
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"web" | "app" | null>(null);
   const firedExpired = useRef(false);
+  const [mode, setMode] = useState<"web" | "app">(pairing.web_url ? "web" : "app");
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 500);
@@ -35,15 +36,13 @@ function PairingQrCard({
     }
   }, [remaining, onExpired]);
 
-  const copyUri = async () => {
+  const copy = async (value: string, which: "web" | "app") => {
     try {
-      // Use the native clipboard command so the copy also works without
-      // browser clipboard permissions and is not captured into history.
-      await api.copyText(pairing.uri);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      await api.copyText(value);
+      setCopied(which);
+      window.setTimeout(() => setCopied(null), 1800);
     } catch {
-      /* the URI stays selectable below if the clipboard is busy */
+      /* selectable below */
     }
   };
 
@@ -63,27 +62,45 @@ function PairingQrCard({
   }
 
   const expiringSoon = remaining < 30_000;
+  const webAvailable = !!pairing.web_url && !!pairing.web_qr_svg;
+  const activeMode = mode === "web" && webAvailable ? "web" : "app";
+  const activeQr = activeMode === "web" ? pairing.web_qr_svg! : pairing.qr_svg;
+  const activeUri = activeMode === "web" ? pairing.web_url! : pairing.uri;
 
   return (
     <div className="pair-card">
       <div className="pair-qr">
         <img
-          src={`data:image/svg+xml;utf8,${encodeURIComponent(pairing.qr_svg)}`}
+          src={`data:image/svg+xml;utf8,${encodeURIComponent(activeQr)}`}
           alt="Pairing QR code"
           width={236}
           height={236}
         />
+        <div className="pair-mode-toggle" style={{ display: "flex", gap: 8, marginTop: 10, justifyContent: "center" }}>
+          <button className={`button ${activeMode === "web" ? "primary" : "ghost"}`} disabled={!webAvailable} onClick={() => setMode("web")}>
+            Phone web
+          </button>
+          <button className={`button ${activeMode === "app" ? "primary" : "ghost"}`} onClick={() => setMode("app")}>
+            App / CLI
+          </button>
+        </div>
       </div>
       <div className="pair-details">
         <span className="eyebrow">
           <Icon name="zap" size={12} /> Pairing window open
         </span>
-        <h3>Scan this code with the PastePigeon app</h3>
+        <h3>{activeMode === "web" ? "Scan with your phone camera" : "Scan with the PastePigeon app"}</h3>
         <p>
-          On the other device choose <strong>Join with pairing link</strong> and scan the QR code,
-          or paste the link. Only one device can use this link, and it expires in{" "}
-          <strong className="mono">{countdown(remaining)}</strong>.
+          {activeMode === "web" ? (
+            <>Open this link on your phone (same Wi-Fi). It opens a local web page on this PC and pairs with a 6-digit code. The page must stay open while you use it.</>
+          ) : (
+            <>On the other device choose <strong>Join with pairing link</strong> and scan the QR code, or paste the link. This also works with the <span className="mono">pigeon</span> CLI.</>
+          )}{" "}
+          Only one device can use this link, and it expires in <strong className="mono">{countdown(remaining)}</strong>.
         </p>
+        {!webAvailable && (
+          <p className="muted small">The phone web link is unavailable (web server disabled or not running). You can still pair with the PastePigeon app or CLI link.</p>
+        )}
         <div className="pair-timer">
           <ProgressBar
             value={remaining}
@@ -98,12 +115,12 @@ function PairingQrCard({
           </div>
         </div>
         <div className="uri-box">
-          <code>{pairing.uri}</code>
+          <code>{activeUri}</code>
         </div>
         <div className="pair-actions">
-          <button className="button primary" onClick={() => void copyUri()}>
-            {copied ? <Icon name="check" size={16} /> : <Icon name="copy" size={16} />}
-            {copied ? "Copied" : "Copy pairing link"}
+          <button className="button primary" onClick={() => void copy(activeUri, activeMode)}>
+            {copied === activeMode ? <Icon name="check" size={16} /> : <Icon name="copy" size={16} />}
+            {copied === activeMode ? "Copied" : activeMode === "web" ? "Copy web link" : "Copy app link"}
           </button>
           <button className="button ghost" onClick={onClose}>
             Close window
@@ -112,13 +129,11 @@ function PairingQrCard({
         <div className="pair-note">
           <Icon name="shield" size={17} />
           <span>
-            Both screens show a 6-digit code after connecting. Approve only when the codes match
-            exactly. Clipboard content is end-to-end encrypted and never sent through a server.
+            Both screens show a 6-digit code after connecting. Approve only when the codes match exactly. Clipboard content is end-to-end encrypted and never sent through a server.
           </span>
         </div>
         <p className="muted small">
-          Listening at <span className="mono">{pairing.host}</span> — devices must be on the same
-          local network (or reachable VPN).
+          Listening at <span className="mono">{pairing.host}</span> - devices must be on the same local network (or reachable VPN). {activeMode === "web" ? "The web page is served by this PC over plain HTTP; the pairing/data is still end-to-end encrypted inside that page." : ""}
         </p>
       </div>
     </div>
@@ -133,7 +148,7 @@ const STEPS = [
   },
   {
     title: "Scan from the other device",
-    text: "The other device connects directly over your local network.",
+    text: "A phone can use the web link; apps/CLI use the app link.",
     icon: "smartphone",
   },
   {
@@ -207,9 +222,7 @@ export function PairView({
           <span className="eyebrow">Pairing</span>
           <h2>Pair another device</h2>
           <p>
-            Open a short-lived pairing window on this PC, then scan the QR code from PastePigeon on
-            your phone or enter the link on another computer. The link is single-use and pins this
-            PC&apos;s encryption key.
+            Open a short-lived pairing window on this PC, then scan the QR code with your phone camera for the web client, or use the app/CLI link on another device. The link is single-use and pins this PC&apos;s encryption key.
           </p>
           <div className="pair-controls">
             <label className="field inline">
@@ -228,7 +241,7 @@ export function PairView({
               disabled={busy || !!status.listen_error}
               onClick={() => void open()}
             >
-              <Icon name="pair" size={18} /> {busy ? "Opening…" : "Open pairing window"}
+              <Icon name="pair" size={18} /> {busy ? "Opening..." : "Open pairing window"}
             </button>
           </div>
           <div className="steps">

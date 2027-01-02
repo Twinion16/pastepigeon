@@ -1,7 +1,7 @@
 # PastePigeon protocol v1 — encrypted clipboard sync
 
 **Status:** implemented in `crates/pigeon-core` (wire version `pastepigeon/1`)  
-**Applies to:** `pigeon-core`, `pigeon-cli`, Windows desktop app; Android and iOS clients are expected to implement the same wire protocol.
+**Applies to:** `pigeon-core`, `pigeon-cli`, Windows desktop app, and the built-in browser web client (LAN). Android and iOS clients are expected to implement the same wire protocol.
 
 This document is the normative description of how two PastePigeon devices pair and exchange clipboard items in protocol v1. The reference implementation lives in `crates/pigeon-core/src/`.
 
@@ -74,6 +74,7 @@ All parameter values are percent-encoded with the non-alphanumeric set (`.` beco
 ## 4. Transport and framing
 
 - **Transport:** TCP. Default listening port `47823` (`0.0.0.0`). Clients connect outgoing to `host:port` from the link.
+- **Browser web client (LAN):** the Windows app may also serve a static web client over plain HTTP (default `0.0.0.0:47825`, disable with port `0` / setting off). The browser opens `http://<lan-ip>:<web_port>/#pair=<base64url(pairing URI)>` (the pairing token stays in the URL fragment and is stripped from the page after reading). The page opens a WebSocket to `/ws` and sends the same raw Noise/TCP bytes as binary frames; the desktop app bridges those bytes to the normal Noise/session handler. The web client uses `platform: "web"` and advertises `file_transfer_v1`. The page must stay open (no background sync). Because the page is served over plain HTTP on the LAN, the browser does not provide a secure-context guarantee for the JavaScript transport; the Noise layer still provides end-to-end encryption and the SAS must be compared on both screens.
 - **Roles:** the accepting side (`host`, Noise responder / XX initiator pattern-wise the **responder**) and the connecting side (`guest`, Noise **initiator**). Note the Noise term "initiator" is the connecting device.
 - **Framing:** every message is preceded by a 4-byte big-endian unsigned length.
   - During the handshake, frames are raw Noise handshake messages capped at `MAX_HANDSHAKE_FRAME_BYTES = 4096` bytes.

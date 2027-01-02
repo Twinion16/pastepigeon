@@ -340,7 +340,7 @@ export function KindIcon({ kind, size = 15 }: { kind: HistoryDto["kind"]; size?:
   return <Icon name={kind === "link" ? "link" : kind === "code" ? "code" : "text"} size={size} />;
 }
 
-/** Platform family → matching line icon. */
+/** Platform family -> matching line icon. */
 export function PlatformIcon({ platform, size = 20 }: { platform: string; size?: number }) {
   switch (platformFamily(platform)) {
     case "windows":
@@ -350,6 +350,8 @@ export function PlatformIcon({ platform, size = 20 }: { platform: string; size?:
       return <Icon name="smartphone" size={size} />;
     case "linux":
       return <Icon name="laptop" size={size} />;
+    case "web":
+      return <Icon name="globe" size={size} />;
     default:
       return <Icon name="devices" size={size} />;
   }

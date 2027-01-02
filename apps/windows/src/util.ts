@@ -56,11 +56,12 @@ export function platformLabel(platform: string): string {
   if (key === "ios") return "iOS";
   if (key === "macos" || key === "mac" || key === "darwin") return "macOS";
   if (key === "linux") return "Linux";
+  if (key === "web") return "Web browser";
   return platform;
 }
 
 /** Coarse platform family used to pick an icon and accent colour. */
-export function platformFamily(platform: string): "windows" | "android" | "apple" | "linux" | "other" {
+export function platformFamily(platform: string): "windows" | "android" | "apple" | "linux" | "web" | "other" {
   switch (platform.toLowerCase()) {
     case "windows":
       return "windows";
@@ -73,6 +74,8 @@ export function platformFamily(platform: string): "windows" | "android" | "apple
       return "apple";
     case "linux":
       return "linux";
+    case "web":
+      return "web";
     default:
       return "other";
   }

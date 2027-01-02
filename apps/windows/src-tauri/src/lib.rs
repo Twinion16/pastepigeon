@@ -10,6 +10,7 @@ mod commands;
 mod dto;
 mod net;
 mod state;
+mod web;
 
 use std::path::PathBuf;
 
@@ -26,6 +27,7 @@ pub fn run() {
             let state = AppState::load(dir).map_err(std::io::Error::other)?;
             let listener = state::bind_listener(&state);
             app.manage(state);
+            app.manage(std::sync::Mutex::new(None::<web::WebServerHandle>));
 
             setup_tray(app)?;
             // The main window starts hidden (tauri.conf.json) so the startup
@@ -41,6 +43,7 @@ pub fn run() {
                 net::spawn_listener(handle.clone(), listener);
                 net::spawn_discovery_responder(handle.clone());
             }
+            web::restart_web_server(&handle);
             net::spawn_reconnect_loop(handle.clone());
             Ok(())
         })

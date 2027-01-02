@@ -812,6 +812,7 @@ fn cmd_host(dir: &Path, raw: &[String]) -> std::result::Result<(), String> {
             "name",
             "ttl",
             "send",
+            "send-file",
             "sensitive",
             "max-sessions",
             "discovery-port",
@@ -829,6 +830,7 @@ USAGE: pigeon host [options]
   --ttl <seconds>       Pairing window lifetime (default {DEFAULT_PAIR_TTL_SECS})
   --yes                 Approve pairing codes automatically (testing / demos only)
   --send <text>         Send this text to the connected device right after admission
+  --send-file <path>    Send this file to the connected device right after admission
   --once                Exit after the first completed session
   --sensitive <mode>    block (default) or allow automatic sensitive-content sync
   --max-sessions <n>    Exit after n sessions
@@ -967,6 +969,24 @@ USAGE: pigeon host [options]
         };
         state.save_trust()?;
         announce_session(&active);
+
+        // The file goes first so the follow-up text (and its ack) can be
+        // consumed by the serve loop below.
+        if let Some(file_path) = args.value("send-file").map(PathBuf::from) {
+            let mut outgoing =
+                OutgoingFile::open(&file_path).map_err(|e| format!("cannot send file: {e}"))?;
+            let offer = outgoing.offer().clone();
+            if !active.supports_file_transfer() {
+                println!(
+                    "FILE_SKIPPED id={} reason=peer_without_file_transfer",
+                    offer.transfer_id
+                );
+                let _ = io::stdout().flush();
+            } else if let Err(e) = transfer_file(&mut active.session, &offer, &mut outgoing) {
+                println!("FILE_ERROR {e}");
+                let _ = io::stdout().flush();
+            }
+        }
 
         let sent_id = match args.value("send") {
             Some(text) => {

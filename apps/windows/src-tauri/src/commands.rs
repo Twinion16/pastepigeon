@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use pigeon_core::history::HistoryFilter;
 use pigeon_core::identity::Platform;
 use pigeon_core::model::MAX_TEXT_BYTES;
@@ -47,9 +49,12 @@ pub fn update_profile(state: State<'_, AppState>, name: String) -> Result<Status
 
 #[tauri::command]
 pub fn set_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     sensitive_policy: String,
     retention_days: u32,
+    web_enabled: Option<bool>,
+    web_port: Option<u16>,
 ) -> Result<StatusDto, String> {
     let policy = match sensitive_policy.as_str() {
         "block" => SensitivePolicy::Block,
@@ -59,16 +64,31 @@ pub fn set_settings(
     if retention_days > 3650 {
         return Err("Retention must be between 0 and 3650 days.".into());
     }
-    let sync_policy = {
+    let web_changed = {
         let mut settings = state.settings.lock_ok();
+        let new_web_enabled = web_enabled.unwrap_or(settings.web_enabled);
+        let new_web_port = web_port.unwrap_or(settings.web_port);
+        if new_web_port == 1 {
+            return Err("Web port must be 0 (disabled) or a valid port from 1024 to 65535.".into());
+        }
+        let changed = new_web_enabled != settings.web_enabled || new_web_port != settings.web_port;
         settings.sensitive_policy = policy;
         settings.retention_days = retention_days;
-        settings.sync_policy()
+        settings.web_enabled = new_web_enabled;
+        settings.web_port = new_web_port;
+        let _ = settings.sync_policy();
+        changed
     };
     state.save_settings()?;
+    let sync_policy = state.settings.lock_ok().sync_policy();
     // Applying the policy may trim history via retention or capacity limits.
     state.engine.lock_ok().set_policy(sync_policy);
     state.save_history()?;
+    if web_changed {
+        crate::web::restart_web_server(&app);
+        // Refresh the open pairing QR so it reflects the new web URL.
+        refresh_pairing_web(&app, &state);
+    }
     Ok(build_status(&state))
 }
 
@@ -108,8 +128,32 @@ pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<Status
     Ok(build_status(&state))
 }
 
+fn web_pairing_for_uri(_app: &AppHandle, state: &AppState, uri: &str) -> (Option<String>, Option<String>) {
+    let web = state.web.lock_ok().clone();
+    let Some(base) = web.url else {
+        return (None, None);
+    };
+    let encoded = URL_SAFE_NO_PAD.encode(uri.as_bytes());
+    let base = base.trim_end_matches('/');
+    let web_url = format!("{base}/#pair={encoded}");
+    match make_qr_svg(&web_url) {
+        Ok(svg) => (Some(web_url), Some(svg)),
+        Err(_) => (Some(web_url), None),
+    }
+}
+
+fn refresh_pairing_web(app: &AppHandle, state: &AppState) {
+    let mut guard = state.pairing.lock_ok();
+    if let Some(active) = guard.as_mut() {
+        let (web_url, web_qr_svg) = web_pairing_for_uri(app, state, &active.uri);
+        active.web_url = web_url;
+        active.web_qr_svg = web_qr_svg;
+    }
+}
+
 #[tauri::command]
 pub fn open_pairing(
+    app: AppHandle,
     state: State<'_, AppState>,
     ttl_secs: Option<u64>,
 ) -> Result<StatusDto, String> {
@@ -138,6 +182,7 @@ pub fn open_pairing(
         .map_err(|e| format!("Could not create a pairing link: {e}"))?
         .to_uri();
     let qr_svg = make_qr_svg(&uri)?;
+    let (web_url, web_qr_svg) = web_pairing_for_uri(&app, &state, &uri);
 
     // Replacing a window invalidates prompts from the previous one.
     cancel_pending_pairing(&state);
@@ -145,6 +190,8 @@ pub fn open_pairing(
         offer,
         uri,
         qr_svg,
+        web_url,
+        web_qr_svg,
     });
     Ok(build_status(&state))
 }
