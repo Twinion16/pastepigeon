@@ -20,6 +20,8 @@ export interface PeerDto {
   name: string;
   platform: string;
   connected_at_ms: number;
+  supports_files: boolean;
+  sending_file: boolean;
 }
 
 export interface PairingInfoDto {
@@ -53,6 +55,7 @@ export interface StatusDto {
   history_count: number;
   settings: SettingsDto;
   data_dir: string;
+  received_dir: string;
   version: string;
   protocol: string;
 }

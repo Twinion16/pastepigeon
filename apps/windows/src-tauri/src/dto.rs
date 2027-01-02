@@ -53,6 +53,10 @@ pub struct PeerDto {
     pub name: String,
     pub platform: String,
     pub connected_at_ms: u64,
+    /// Whether this live session negotiated the `file_transfer_v1` extension.
+    pub supports_files: bool,
+    /// Whether a file from this PC is currently being sent on this session.
+    pub sending_file: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +94,8 @@ pub struct StatusDto {
     pub history_count: usize,
     pub settings: SettingsDto,
     pub data_dir: String,
+    /// Folder where verified incoming files are saved.
+    pub received_dir: String,
     pub version: String,
     pub protocol: String,
 }

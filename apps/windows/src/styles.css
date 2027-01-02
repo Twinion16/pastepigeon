@@ -1447,6 +1447,18 @@ textarea:focus {
   gap: 10px;
 }
 
+.device-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-note {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
 .connect-row {
   display: flex;
   flex-wrap: wrap;

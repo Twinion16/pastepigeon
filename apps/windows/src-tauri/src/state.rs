@@ -5,13 +5,15 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use pigeon_core::discovery::{DiscoveryResponder, DEFAULT_DISCOVERY_PORT};
 use pigeon_core::history::{History, DEFAULT_MAX_ENTRIES};
 use pigeon_core::identity::{Identity, Platform};
 use pigeon_core::protocol::WireMessage;
+use pigeon_core::transfer::OutgoingFile;
 use pigeon_core::sync::{SensitivePolicy, SyncEngine, SyncPolicy};
 use pigeon_core::{now_ms, PairingOffer, TrustStore, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
@@ -143,6 +145,12 @@ impl DataPaths {
             dir,
         }
     }
+
+    /// Folder where files received from trusted devices are saved after their
+    /// size and BLAKE3 digest have been verified.
+    pub fn received_dir(&self) -> PathBuf {
+        self.dir.join("received")
+    }
 }
 
 /// The open pairing window: the cryptographic offer plus its QR rendering.
@@ -153,9 +161,10 @@ pub struct ActiveOffer {
 }
 
 /// Commands sent to a live session thread.
-#[derive(Debug)]
 pub enum SessionCmd {
     Send(WireMessage),
+    /// Offer `file` to the peer and drive the chunked transfer on this session.
+    SendFile(OutgoingFile),
     Close,
 }
 
@@ -166,6 +175,10 @@ pub struct SessionHandle {
     pub name: String,
     pub platform: Platform,
     pub connected_at_ms: u64,
+    /// Whether the peer advertised `file_transfer_v1` during the handshake.
+    pub supports_files: bool,
+    /// True while a file from this PC is being offered/sent on the session.
+    pub sending_file: Arc<AtomicBool>,
     pub tx: Sender<SessionCmd>,
 }
 
@@ -349,6 +362,8 @@ pub fn build_status(state: &AppState) -> StatusDto {
                 name: handle.name.clone(),
                 platform: handle.platform.as_str().to_string(),
                 connected_at_ms: handle.connected_at_ms,
+                supports_files: handle.supports_files,
+                sending_file: handle.sending_file.load(Ordering::Relaxed),
             })
             .collect();
         list.sort_by_key(|peer| peer.connected_at_ms);
@@ -382,6 +397,7 @@ pub fn build_status(state: &AppState) -> StatusDto {
             autostart: crate::autostart::is_enabled(),
         },
         data_dir: state.paths.dir.display().to_string(),
+        received_dir: state.paths.received_dir().display().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         protocol: PROTOCOL_VERSION.to_string(),
     }

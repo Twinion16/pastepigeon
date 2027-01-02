@@ -19,6 +19,7 @@ use state::AppState;
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = resolve_data_dir(&handle)?;
@@ -69,6 +70,8 @@ pub fn run() {
             commands::forget_device,
             commands::update_permissions,
             commands::send_text,
+            commands::send_file,
+            commands::open_received_folder,
             commands::connect_trusted_device,
         ])
         .run(tauri::generate_context!())

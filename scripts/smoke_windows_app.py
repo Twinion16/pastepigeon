@@ -17,26 +17,43 @@ This launches `pastepigeon.exe` against a throwaway data directory, pairs a
   8. with LAN discovery enabled, the app finds a trusted CLI host that answers
      discovery probes (no remembered address) and connects to it on its own;
   9. a normal launch shows a visible main window, while `--hidden` (what the
-     Windows startup entry uses) stays out of sight and still syncs.
+     Windows startup entry uses) stays out of sight and still syncs;
+ 10. a CLI node can send a file to the running app: the app accepts it
+     (permission permitting), verifies size + BLAKE3 and saves it into its
+     `received` folder without touching clipboard history;
+ 11. with the per-device `receive_files` permission off, the app declines the
+     offer and nothing is written;
+ 12. the app itself can send a file: the real `send_file` command is invoked
+     through the live webview (WebView2 remote debugging), streams the chunks
+     over the encrypted session, and a CLI host saves and verifies the file.
 
 Requirements: Windows, an interactive desktop session, and built debug binaries:
     cargo build -p pigeon-cli
-    cargo build --manifest-path apps/windows/src-tauri/Cargo.toml
     (cd apps/windows && npm install && npm run build)
+    cargo build --manifest-path apps/windows/src-tauri/Cargo.toml --features custom-protocol
+
+The `custom-protocol` feature makes the debug exe serve the built frontend from
+`dist/` exactly like a release build. Without it the webview points at the
+vite dev server (`http://127.0.0.1:1420`) and shows an error page instead of
+the app.
 
 Usage:
     python scripts/smoke_windows_app.py [--keep-data]
 """
+import base64
 import ctypes
 import json
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -196,9 +213,13 @@ def write_settings(app_dir: Path, **overrides) -> None:
     )
 
 
-def start_app(app_dir: Path, log_path: Path, *args: str) -> subprocess.Popen:
+def start_app(
+    app_dir: Path, log_path: Path, *args: str, env_extra: dict | None = None
+) -> subprocess.Popen:
     env = os.environ.copy()
     env["PIGEON_DATA_DIR"] = str(app_dir)
+    if env_extra:
+        env.update(env_extra)
     log = open(log_path, "w", encoding="utf-8")
     try:
         return subprocess.Popen(
@@ -206,6 +227,166 @@ def start_app(app_dir: Path, log_path: Path, *args: str) -> subprocess.Popen:
         )
     finally:
         log.close()
+
+
+class LineCollector(threading.Thread):
+    """Collect a process's stdout lines in the background."""
+
+    def __init__(self, proc: subprocess.Popen):
+        super().__init__(daemon=True)
+        self.lines: list[str] = []
+        self.eof = threading.Event()
+        self._proc = proc
+
+    def run(self):
+        stream = self._proc.stdout
+        if stream is None:
+            self.eof.set()
+            return
+        for line in stream:
+            self.lines.append(line.rstrip("\r\n"))
+        self.eof.set()
+
+
+def wait_for_collected_line(
+    collector: LineCollector, pattern: str, timeout: float = 30.0
+) -> re.Match:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for line in collector.lines:
+            match = re.search(pattern, line)
+            if match:
+                return match
+        if collector.eof.is_set():
+            break
+        time.sleep(0.1)
+    raise AssertionError(
+        f"{pattern!r} never appeared in host output:\n" + "\n".join(collector.lines)
+    )
+
+
+class MiniWs:
+    """Minimal RFC 6455 WebSocket client, just enough for one CDP session."""
+
+    def __init__(self, url: str):
+        assert url.startswith("ws://"), f"unexpected debugger url {url}"
+        host_port, path = url[len("ws://"):].split("/", 1)
+        host, port = host_port.split(":")
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock = socket.create_connection((host, int(port)), timeout=10)
+        sock.sendall((
+            f"GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode())
+        buffer = b""
+        while b"\r\n\r\n" not in buffer:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise AssertionError("debugger websocket handshake failed")
+            buffer += chunk
+        status = buffer.split(b"\r\n", 1)[0].decode()
+        assert "101" in status, f"debugger websocket handshake rejected: {status}"
+        self._sock = sock
+        self._sock.settimeout(30.0)
+        self._buffer = buffer.split(b"\r\n\r\n", 1)[1]
+
+    def _read_exact(self, count: int) -> bytes:
+        while len(self._buffer) < count:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise AssertionError("debugger websocket closed")
+            self._buffer += chunk
+        data, self._buffer = self._buffer[:count], self._buffer[count:]
+        return data
+
+    def send_text(self, text: str) -> None:
+        payload = text.encode()
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def recv_text(self) -> str:
+        message = b""
+        while True:
+            head = self._read_exact(2)
+            opcode = head[0] & 0x0F
+            length = head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._read_exact(8))[0]
+            payload = self._read_exact(length)
+            if opcode == 0x8:  # close
+                raise AssertionError("debugger websocket closed by remote")
+            if opcode == 0x9:  # ping -> pong (masked)
+                mask = os.urandom(4)
+                self._sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask + payload)
+                continue
+            message += payload
+            if head[0] & 0x80:  # FIN
+                return message.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+def cdp_page_websocket(port: int, timeout: float = 20.0) -> MiniWs:
+    """Find the app's page target on the local DevTools endpoint."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/json", timeout=2
+            ) as response:
+                targets = json.loads(response.read().decode())
+            for target in targets:
+                if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
+                    return MiniWs(target["webSocketDebuggerUrl"])
+        except OSError:
+            time.sleep(0.25)
+    raise AssertionError(f"no DevTools page target appeared on port {port}")
+
+
+def cdp_invoke(ws: MiniWs, command: str, args_json: str) -> str:
+    """Run `window.__TAURI__.core.invoke` in the real webview and return the
+    resolved string ('OK' or 'ERR:<reason>')."""
+    expression = (
+        f"window.__TAURI__.core.invoke('{command}', {args_json})"
+        ".then(() => 'OK', (e) => 'ERR:' + String(e))"
+    )
+    ws.send_text(json.dumps({
+        "id": 1,
+        "method": "Runtime.evaluate",
+        "params": {"expression": expression, "awaitPromise": True, "returnByValue": True},
+    }))
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        payload = json.loads(ws.recv_text())
+        if payload.get("id") == 1:
+            if "error" in payload:
+                raise AssertionError(f"DevTools error: {payload['error']}")
+            result = payload.get("result", {})
+            if result.get("exceptionDetails"):
+                raise AssertionError(
+                    f"invoke threw: {json.dumps(result['exceptionDetails'])}"
+                )
+            return str(result.get("result", {}).get("value"))
+    raise AssertionError("DevTools never answered the evaluate")
 
 
 def visible_window_count(pid: int) -> int:
@@ -290,6 +471,7 @@ def main() -> int:
     app_dir = root / "appdata"
     logs: list[Path] = []
     app_proc: subprocess.Popen | None = None
+    stray_hosts: list[subprocess.Popen] = []
     original_clipboard = ""
     try:
         original_clipboard = read_clipboard()
@@ -569,6 +751,157 @@ def main() -> int:
         stop_app(app_proc)
         app_proc = None
 
+        # ---- 11. CLI sends a file to the app: permission on, multi-chunk
+        # transfer accepted, size + BLAKE3 verified, saved to `received`,
+        # never enters clipboard history.
+        file_port = free_port()
+        write_settings(
+            app_dir,
+            listen_port=file_port,
+            sync_paused=False,
+            auto_reconnect=False,
+            lan_discovery=False,
+            known_addrs={},
+        )
+        outbox = root / "outbox"
+        outbox.mkdir(exist_ok=True)
+        big_path = outbox / "photo.bin"
+        big_data = os.urandom(2 * 45056 + 1234)  # two full chunks + a partial one
+        big_path.write_bytes(big_data)
+
+        log6 = root / "app6.log"
+        logs.append(log6)
+        app_proc = start_app(app_dir, log6)
+        wait_for_port(file_port, app_proc)
+        sent_file = subprocess.run(
+            [str(PIGEON), "--data-dir", str(cli_dir), "send-file",
+             f"127.0.0.1:{file_port}", "--device", host_id, "--file", str(big_path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert sent_file.returncode == 0, sent_file.stdout + sent_file.stderr
+        assert "FILE_ACCEPTED" in sent_file.stdout, sent_file.stdout
+        assert "chunks=3" in sent_file.stdout, sent_file.stdout
+        assert "ok=true" in sent_file.stdout, sent_file.stdout
+        assert "saved_name=photo.bin" in sent_file.stdout, sent_file.stdout
+        saved = app_dir / "received" / "photo.bin"
+        assert saved.exists(), "app did not save the received file"
+        assert saved.read_bytes() == big_data, "received file content differs"
+        leftovers = [p.name for p in (app_dir / "received").glob("*.part")]
+        assert not leftovers, f"temporary part files left behind: {leftovers}"
+        assert all("photo.bin" not in t for t in read_history_texts(app_dir)), (
+            "received file leaked into clipboard history"
+        )
+        print("[ok] CLI -> app: 3-chunk file accepted, verified and saved to received/")
+        stop_app(app_proc)
+        app_proc = None
+
+        # ---- 12. Permission off: the app must decline and write nothing.
+        trust_path = app_dir / "trust.json"
+        trust = json.loads(trust_path.read_text(encoding="utf-8"))
+        for device in trust.get("devices", []):
+            if device.get("device_id") == cli_id:
+                device.setdefault("permissions", {})["receive_files"] = False
+        trust_path.write_text(json.dumps(trust, indent=2), encoding="utf-8")
+
+        reject_port = free_port()
+        write_settings(
+            app_dir,
+            listen_port=reject_port,
+            sync_paused=False,
+            auto_reconnect=False,
+            lan_discovery=False,
+            known_addrs={},
+        )
+        log7 = root / "app7.log"
+        logs.append(log7)
+        app_proc = start_app(app_dir, log7)
+        wait_for_port(reject_port, app_proc)
+        rejected = subprocess.run(
+            [str(PIGEON), "--data-dir", str(cli_dir), "send-file",
+             f"127.0.0.1:{reject_port}", "--device", host_id, "--file", str(big_path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert rejected.returncode != 0, (
+            f"send-file should fail when the app declines:\n{rejected.stdout}"
+        )
+        assert "rejected the file" in rejected.stdout + rejected.stderr, (
+            rejected.stdout + rejected.stderr
+        )
+        assert "disabled" in rejected.stdout + rejected.stderr, (
+            rejected.stdout + rejected.stderr
+        )
+        assert not (app_dir / "received" / "photo (1).bin").exists(), (
+            "app saved a file despite receive_files being disabled"
+        )
+        print("[ok] CLI -> app: file offer declined when receive_files is off")
+
+        # Restore the permission for later runs.
+        for device in trust.get("devices", []):
+            if device.get("device_id") == cli_id:
+                device["permissions"]["receive_files"] = True
+        trust_path.write_text(json.dumps(trust, indent=2), encoding="utf-8")
+        stop_app(app_proc)
+        app_proc = None
+
+        # ---- 13. App sends a file: a CLI host listens, the app auto-connects,
+        # and the real `send_file` command is invoked through the live webview
+        # via WebView2 remote debugging. The CLI host saves + verifies the file.
+        cli_recv = root / "clirecv"
+        cli_host_port = free_port()
+        cli_host = subprocess.Popen(
+            [str(PIGEON), "--data-dir", str(cli_dir), "host",
+             "--bind", f"127.0.0.1:{cli_host_port}", "--save-dir", str(cli_recv),
+             "--name", "Smoke Phone"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        stray_hosts.append(cli_host)
+        host_lines = LineCollector(cli_host)
+        host_lines.start()
+        wait_for_collected_line(host_lines, r"^LISTENING", timeout=15)
+
+        send_port = free_port()
+        cdp_port = free_port()
+        write_settings(
+            app_dir,
+            listen_port=send_port,
+            sync_paused=False,
+            auto_reconnect=True,
+            lan_discovery=False,
+            known_addrs={cli_id: f"127.0.0.1:{cli_host_port}"},
+        )
+        log8 = root / "app8.log"
+        logs.append(log8)
+        app_proc = start_app(
+            app_dir, log8,
+            env_extra={"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": f"--remote-debugging-port={cdp_port}"},
+        )
+        wait_for_port(send_port, app_proc)
+        wait_for_collected_line(host_lines, r"^SESSION_ESTABLISHED", timeout=30)
+
+        out_path = outbox / "app-report.bin"
+        out_data = os.urandom(3 * 45056 + 4321)  # four chunks
+        out_path.write_bytes(out_data)
+
+        ws = cdp_page_websocket(cdp_port)
+        try:
+            outcome = cdp_invoke(
+                ws, "send_file",
+                json.dumps({"deviceId": cli_id, "path": str(out_path)}),
+            )
+            assert outcome == "OK", f"send_file command failed in the webview: {outcome}"
+        finally:
+            ws.close()
+        wait_for_collected_line(host_lines, r"^FILE_SAVED", timeout=30)
+        assert "FILE_FAILED" not in "\n".join(host_lines.lines), "\n".join(host_lines.lines)
+        received = cli_recv / "app-report.bin"
+        assert received.read_bytes() == out_data, "CLI received different bytes"
+        print("[ok] app -> CLI: file sent from the real app UI command and verified by the CLI host")
+
+        stop_app(app_proc)
+        app_proc = None
+        cli_host.kill()
+        cli_host.wait(timeout=10)
+
         print("WINDOWS APP SMOKE TEST PASSED")
         return 0
     except Exception as error:
@@ -580,6 +913,13 @@ def main() -> int:
         return 1
     finally:
         stop_app(app_proc)
+        for host in stray_hosts:
+            if host.poll() is None:
+                host.kill()
+                try:
+                    host.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
         try:
             if original_clipboard:
                 write_clipboard(original_clipboard)

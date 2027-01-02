@@ -1,18 +1,21 @@
 //! Tauri commands exposed to the frontend (`src/api.ts`).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use pigeon_core::history::HistoryFilter;
 use pigeon_core::identity::Platform;
 use pigeon_core::model::MAX_TEXT_BYTES;
 use pigeon_core::sync::SensitivePolicy;
+use pigeon_core::transfer::{OutgoingFile, MAX_FILE_BYTES};
 use pigeon_core::{now_ms, DevicePermissions, PairingOffer};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::dto::{HistoryDto, StatusDto};
 use crate::net;
 use crate::state::{
-    build_status, cancel_pending_pairing, ActiveOffer, AppState, LockExt,
+    build_status, cancel_pending_pairing, ActiveOffer, AppState, LockExt, SessionCmd,
 };
 
 #[tauri::command]
@@ -310,6 +313,87 @@ pub fn send_text(
     let queued = net::broadcast_item(&app, &item);
     let _ = app.emit("refresh", ());
     Ok(queued)
+}
+
+/// Offer a local file to one connected, trusted device over the encrypted
+/// session. The session thread streams chunks and reports progress/results as
+/// toasts. Only regular files up to 50 MiB are accepted.
+#[tauri::command]
+pub fn send_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    path: String,
+) -> Result<(), String> {
+    let path = PathBuf::from(path.trim());
+    if path.as_os_str().is_empty() {
+        return Err("Choose a file to send.".into());
+    }
+    {
+        let registry = state.sessions.lock_ok();
+        let Some(handle) = registry.sessions.get(&device_id) else {
+            return Err("That device is not connected right now.".into());
+        };
+        if !handle.supports_files {
+            return Err(
+                "That device does not support file transfer (it may be running an older version)."
+                    .into(),
+            );
+        }
+    }
+    let file = OutgoingFile::open(&path).map_err(|error| match error {
+        pigeon_core::Error::TooLarge(size, _) => format!(
+            "That file is {:.1} MiB; the limit is {} MiB.",
+            size as f64 / (1024.0 * 1024.0),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ),
+        pigeon_core::Error::Protocol(_) => "Only regular files can be sent.".to_string(),
+        pigeon_core::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            "That file no longer exists.".to_string()
+        }
+        other => format!("Could not read that file: {other}"),
+    })?;
+
+    let (tx, sending) = {
+        let registry = state.sessions.lock_ok();
+        let Some(handle) = registry.sessions.get(&device_id) else {
+            return Err("That device is not connected right now.".into());
+        };
+        (handle.tx.clone(), handle.sending_file.clone())
+    };
+    if sending
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("A file is already being sent to that device. Wait for it to finish.".into());
+    }
+    if tx.send(SessionCmd::SendFile(file)).is_err() {
+        sending.store(false, Ordering::SeqCst);
+        return Err("The connection to that device closed.".into());
+    }
+    let _ = app.emit("refresh", ());
+    Ok(())
+}
+
+/// Open the folder that receives verified incoming files in File Explorer.
+#[tauri::command]
+pub fn open_received_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.paths.received_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Could not create the received folder: {e}"))?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open the received folder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Err("Opening the received folder is only implemented on Windows.".into())
+    }
 }
 
 #[tauri::command]

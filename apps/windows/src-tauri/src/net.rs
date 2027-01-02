@@ -7,11 +7,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pigeon_core::discovery::{AnnouncementInfo, DiscoveryBrowser, DiscoveryResponder};
 use pigeon_core::protocol::{AckStatus, WireMessage};
+use pigeon_core::transfer::{FileOffer, FileReceiver, OutgoingFile};
 use pigeon_core::{accept_connection, connect_trusted, now_ms};
 use pigeon_core::{
     ActiveSession, AuthPrompt, CaptureOutcome, RemoteOutcome, Session, TrustStore,
@@ -33,6 +35,11 @@ const RECONNECT_TICK: Duration = Duration::from_secs(5);
 const RECONNECT_RETRY_MS: u64 = 20_000;
 /// How long the reconnect loop waits for LAN discovery answers per round.
 const DISCOVERY_WAIT_MS: u64 = 650;
+/// File chunks streamed per session-loop iteration while a transfer is active.
+/// Yielding between batches keeps the loop reading peer messages instead of
+/// blocking on one long burst (so an opposite-direction transfer, acks and
+/// pings keep flowing while a file is being sent).
+const CHUNKS_PER_TICK: usize = 16;
 
 struct ResetFlag<'a>(&'a AtomicBool);
 
@@ -237,12 +244,16 @@ pub fn spawn_session(app: &AppHandle, active: ActiveSession) {
     let state = app.state::<AppState>();
     let session_id = state.next_session_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<SessionCmd>();
+    let supports_files = active.supports_file_transfer();
+    let sending = Arc::new(AtomicBool::new(false));
     let handle = SessionHandle {
         session_id,
         peer_id: active.peer.device_id.clone(),
         name: active.peer.name.clone(),
         platform: active.peer.platform,
         connected_at_ms: now_ms(),
+        supports_files,
+        sending_file: sending.clone(),
         tx,
     };
     {
@@ -254,15 +265,41 @@ pub fn spawn_session(app: &AppHandle, active: ActiveSession) {
     let _ = app.emit("refresh", ());
 
     let app = app.clone();
-    thread::spawn(move || session_loop(app, active, rx, session_id));
+    thread::spawn(move || session_loop(app, active, rx, session_id, sending));
 }
 
-fn session_loop(app: AppHandle, active: ActiveSession, rx: Receiver<SessionCmd>, session_id: u64) {
+/// One outgoing file transfer per session, with its handshake phase.
+struct OutgoingTransfer {
+    file: OutgoingFile,
+    phase: SendPhase,
+}
+
+enum SendPhase {
+    /// Offer sent, waiting for `file_response`.
+    AwaitingAccept,
+    /// Accepted; stream chunks across loop iterations.
+    Streaming,
+    /// `file_complete` sent, waiting for the receiver's `file_result`.
+    AwaitingResult,
+}
+
+fn session_loop(
+    app: AppHandle,
+    active: ActiveSession,
+    rx: Receiver<SessionCmd>,
+    session_id: u64,
+    sending: Arc<AtomicBool>,
+) {
     let state = app.state::<AppState>();
     let peer_id = active.peer.device_id.clone();
     let peer_name = active.peer.name.clone();
+    let supports_files = active.supports_file_transfer();
     let mut session = active.session;
     let _ = session.set_nonblocking(true);
+    // One incoming transfer at a time, written into `<data-dir>/received`.
+    let mut receiver = FileReceiver::new(state.paths.received_dir());
+    // At most one outgoing file per session while its offer is pending.
+    let mut outgoing: Option<OutgoingTransfer> = None;
 
     'outer: loop {
         loop {
@@ -270,6 +307,27 @@ fn session_loop(app: AppHandle, active: ActiveSession, rx: Receiver<SessionCmd>,
                 Ok(SessionCmd::Send(message)) => {
                     if session.send(&message).is_err() {
                         break 'outer;
+                    }
+                }
+                Ok(SessionCmd::SendFile(file)) => {
+                    if outgoing.is_some() {
+                        sending.store(false, Ordering::SeqCst);
+                        emit_toast(
+                            &app,
+                            "warning",
+                            &format!("A file is already being sent to {peer_name}."),
+                        );
+                        continue;
+                    }
+                    match session.send(&file.offer_message()) {
+                        Ok(()) => {
+                            outgoing = Some(OutgoingTransfer {
+                                file,
+                                phase: SendPhase::AwaitingAccept,
+                            });
+                            let _ = app.emit("refresh", ());
+                        }
+                        Err(_) => break 'outer,
                     }
                 }
                 Ok(SessionCmd::Close) => {
@@ -283,10 +341,67 @@ fn session_loop(app: AppHandle, active: ActiveSession, rx: Receiver<SessionCmd>,
             }
         }
 
+        // Stream the next batch of chunks for an accepted transfer. Bounded
+        // per iteration so incoming messages (acks, pings, an opposite
+        // transfer's chunks) are still read between batches.
+        if let Some(transfer) = outgoing.as_mut() {
+            if matches!(transfer.phase, SendPhase::Streaming) {
+                let mut failure: Option<String> = None;
+                for _ in 0..CHUNKS_PER_TICK {
+                    match transfer.file.next_chunk() {
+                        Ok(Some(chunk)) => {
+                            if let Err(error) = session.send(&chunk) {
+                                failure = Some(format!(
+                                    "the connection closed while sending: {error}"
+                                ));
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            match session.send(&transfer.file.complete_message()) {
+                                Ok(()) => transfer.phase = SendPhase::AwaitingResult,
+                                Err(error) => {
+                                    failure = Some(format!(
+                                        "could not finish the transfer: {error}"
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            failure = Some(format!("could not read the file: {error}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = failure {
+                    outgoing = None;
+                    sending.store(false, Ordering::SeqCst);
+                    eprintln!("pastepigeon: sending file to {peer_name} failed: {error}");
+                    emit_toast(
+                        &app,
+                        "error",
+                        &format!("Sending a file to {peer_name} failed: {error}"),
+                    );
+                    let _ = app.emit("refresh", ());
+                    break 'outer;
+                }
+            }
+        }
+
         match session.try_recv::<WireMessage>() {
             Ok(Some(message)) => {
-                if handle_peer_message(&app, &mut session, &peer_id, &peer_name, message)
-                    == ControlFlow::Break(())
+                if handle_peer_message(
+                    &app,
+                    &mut session,
+                    &peer_id,
+                    &peer_name,
+                    supports_files,
+                    message,
+                    &mut receiver,
+                    &mut outgoing,
+                    &sending,
+                ) == ControlFlow::Break(())
                 {
                     break 'outer;
                 }
@@ -296,17 +411,32 @@ fn session_loop(app: AppHandle, active: ActiveSession, rx: Receiver<SessionCmd>,
         }
     }
 
+    // Drop any half-written incoming file and release the sending slot.
+    receiver.cancel_active();
+    if outgoing.take().is_some() {
+        sending.store(false, Ordering::SeqCst);
+        emit_toast(
+            &app,
+            "warning",
+            &format!("File transfer with {peer_name} was interrupted."),
+        );
+    }
     session.shutdown();
     state.sessions.lock_ok().remove_if(&peer_id, session_id);
     let _ = app.emit("refresh", ());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_peer_message(
     app: &AppHandle,
     session: &mut Session,
     peer_id: &str,
     peer_name: &str,
+    supports_files: bool,
     message: WireMessage,
+    receiver: &mut FileReceiver,
+    outgoing: &mut Option<OutgoingTransfer>,
+    sending: &AtomicBool,
 ) -> ControlFlow<()> {
     let state = app.state::<AppState>();
     match message {
@@ -450,6 +580,232 @@ fn handle_peer_message(
             }
             ControlFlow::Continue(())
         }
+        WireMessage::FileOffer {
+            transfer_id,
+            name,
+            size,
+            blake3,
+        } => {
+            let permissions = state
+                .trust
+                .lock_ok()
+                .find_by_id(peer_id)
+                .map(|device| device.permissions.clone());
+            let Some(permissions) = permissions else {
+                // The device was forgotten while the link was still open.
+                let _ = session.send(&WireMessage::Goodbye {
+                    reason: Some("device is no longer trusted".into()),
+                });
+                return ControlFlow::Break(());
+            };
+            let offer = FileOffer {
+                transfer_id: transfer_id.clone(),
+                name: name.clone(),
+                size,
+                blake3,
+            };
+            let response = if supports_files {
+                // Policy: accept automatically when this device allows files
+                // from the peer (the per-device `receive_files` permission).
+                receiver.handle_offer(&offer, permissions.receive_files)
+            } else {
+                // The peer never advertised `file_transfer_v1`; refuse without
+                // writing anything or bothering the user.
+                eprintln!("pastepigeon: refused unnegotiated file offer from {peer_name}");
+                WireMessage::FileResponse {
+                    transfer_id,
+                    accepted: false,
+                    reason: Some("file transfer is not supported by this connection".into()),
+                }
+            };
+            match &response {
+                WireMessage::FileResponse {
+                    accepted: true, ..
+                } => {
+                    emit_toast(
+                        app,
+                        "info",
+                        &format!(
+                            "Receiving {} from {peer_name}…",
+                            display_name(&offer.name, 96)
+                        ),
+                    );
+                }
+                WireMessage::FileResponse {
+                    accepted: false,
+                    reason,
+                    ..
+                } if supports_files => {
+                    let why = reason
+                        .as_deref()
+                        .map(clean_reason)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| "declined".into());
+                    emit_toast(
+                        app,
+                        "warning",
+                        &format!(
+                            "Declined {} from {peer_name}: {why}",
+                            display_name(&offer.name, 96)
+                        ),
+                    );
+                }
+                _ => {}
+            }
+            if session.send(&response).is_err() {
+                return ControlFlow::Break(());
+            }
+            let _ = app.emit("refresh", ());
+            ControlFlow::Continue(())
+        }
+        WireMessage::FileChunk {
+            transfer_id,
+            index,
+            data,
+        } => {
+            if let Some(abort) = receiver.handle_chunk(&transfer_id, index, &data) {
+                if let WireMessage::FileResult {
+                    ok: false, reason, ..
+                } = &abort
+                {
+                    let why = reason.clone().unwrap_or_default();
+                    eprintln!("pastepigeon: file transfer from {peer_name} failed: {why}");
+                    emit_toast(
+                        app,
+                        "warning",
+                        &format!(
+                            "File transfer from {peer_name} failed: {}",
+                            clean_reason(&why)
+                        ),
+                    );
+                }
+                if session.send(&abort).is_err() {
+                    return ControlFlow::Break(());
+                }
+                let _ = app.emit("refresh", ());
+            }
+            ControlFlow::Continue(())
+        }
+        WireMessage::FileComplete { transfer_id } => {
+            let (result, saved) = receiver.handle_complete(&transfer_id);
+            match &saved {
+                Some(path) => {
+                    let saved_name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    emit_toast(
+                        app,
+                        "success",
+                        &format!(
+                            "Saved {} from {peer_name} to the received folder.",
+                            display_name(&saved_name, 96)
+                        ),
+                    );
+                }
+                None => {
+                    if let WireMessage::FileResult {
+                        ok: false, reason, ..
+                    } = &result
+                    {
+                        let why = reason.clone().unwrap_or_default();
+                        eprintln!("pastepigeon: file transfer from {peer_name} failed: {why}");
+                        emit_toast(
+                            app,
+                            "warning",
+                            &format!(
+                                "File from {peer_name} wasn't saved: {}",
+                                clean_reason(&why)
+                            ),
+                        );
+                    }
+                }
+            }
+            if session.send(&result).is_err() {
+                return ControlFlow::Break(());
+            }
+            let _ = app.emit("refresh", ());
+            ControlFlow::Continue(())
+        }
+        WireMessage::FileResponse {
+            transfer_id,
+            accepted,
+            reason,
+        } => {
+            let matches = outgoing
+                .as_ref()
+                .map(|transfer| transfer.file.offer().transfer_id == transfer_id)
+                .unwrap_or(false);
+            if !matches {
+                return ControlFlow::Continue(());
+            }
+            let name = outgoing
+                .as_ref()
+                .map(|transfer| display_name(&transfer.file.offer().name, 96))
+                .unwrap_or_else(|| "file".into());
+            if !accepted {
+                *outgoing = None;
+                sending.store(false, Ordering::SeqCst);
+                let why = reason
+                    .as_deref()
+                    .map(clean_reason)
+                    .filter(|r| !r.is_empty());
+                let suffix = why.map(|r| format!(": {r}")).unwrap_or_default();
+                emit_toast(app, "warning", &format!("{peer_name} declined {name}{suffix}"));
+                let _ = app.emit("refresh", ());
+                return ControlFlow::Continue(());
+            }
+
+            // Accepted: switch to streaming; the loop above feeds the chunks
+            // in bounded batches and finishes with `file_complete`.
+            if let Some(transfer) = outgoing.as_mut() {
+                transfer.phase = SendPhase::Streaming;
+            }
+            emit_toast(app, "info", &format!("Sending {name} to {peer_name}…"));
+            let _ = app.emit("refresh", ());
+            ControlFlow::Continue(())
+        }
+        WireMessage::FileResult {
+            transfer_id,
+            ok,
+            saved_name,
+            reason,
+        } => {
+            let matches = outgoing
+                .as_ref()
+                .map(|transfer| transfer.file.offer().transfer_id == transfer_id)
+                .unwrap_or(false);
+            if !matches {
+                return ControlFlow::Continue(());
+            }
+            let transfer = outgoing.take();
+            sending.store(false, Ordering::SeqCst);
+            let name = transfer
+                .as_ref()
+                .map(|transfer| display_name(&transfer.file.offer().name, 96))
+                .unwrap_or_else(|| "file".into());
+            if ok {
+                let saved = saved_name.as_deref().map(|value| display_name(value, 96));
+                let detail = match saved {
+                    Some(saved) if saved != name => format!(" as {saved}"),
+                    _ => String::new(),
+                };
+                emit_toast(app, "success", &format!("Sent {name} to {peer_name}{detail}."));
+            } else {
+                let why = reason
+                    .as_deref()
+                    .map(clean_reason)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| "the receiver reported an error".into());
+                emit_toast(
+                    app,
+                    "warning",
+                    &format!("{peer_name} couldn't save {name}: {why}"),
+                );
+            }
+            let _ = app.emit("refresh", ());
+            ControlFlow::Continue(())
+        }
         WireMessage::Ping { nonce } => {
             if session.send(&WireMessage::Pong { nonce }).is_err() {
                 return ControlFlow::Break(());
@@ -471,6 +827,21 @@ fn clean_reason(reason: &str) -> String {
         .filter(|c| !c.is_control())
         .take(96)
         .collect()
+}
+
+/// Single-line, length-capped label for a file name in toasts. Never a path.
+fn display_name(name: &str, max_chars: usize) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "file".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Locally copied clipboard text was observed by the watcher thread.

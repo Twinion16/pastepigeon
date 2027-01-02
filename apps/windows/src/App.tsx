@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import * as api from "./api";
 import type {
   HistoryDto,
@@ -778,15 +779,34 @@ function DevicesView({
   const togglePermission = async (
     deviceId: string,
     current: { clipboard_sync: boolean; auto_apply: boolean; receive_files: boolean },
-    key: "clipboard_sync" | "auto_apply",
+    key: "clipboard_sync" | "auto_apply" | "receive_files",
   ) => {
     try {
       await api.updatePermissions(
         deviceId,
         key === "clipboard_sync" ? !current.clipboard_sync : current.clipboard_sync,
         key === "auto_apply" ? !current.auto_apply : current.auto_apply,
-        current.receive_files,
+        key === "receive_files" ? !current.receive_files : current.receive_files,
       );
+      await refresh();
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
+  const pickAndSendFile = async (deviceId: string, deviceName: string) => {
+    try {
+      const picked = await openFileDialog({
+        title: `Send a file to ${deviceName}`,
+        multiple: false,
+        directory: false,
+      });
+      if (!picked || Array.isArray(picked)) return;
+      await api.sendFile(deviceId, picked);
+      pushToast({
+        kind: "info",
+        message: `Offering ${picked.split(/[\\/]/).pop() ?? "file"} to ${deviceName}…`,
+      });
       await refresh();
     } catch (e) {
       onError(errorText(e));
@@ -861,7 +881,9 @@ function DevicesView({
           </div>
         ) : (
           <div className="device-grid">
-            {status.devices.map((d) => (
+            {status.devices.map((d) => {
+              const peer = status.peers.find((p) => p.device_id === d.device_id);
+              return (
               <div key={d.device_id} className="device-card">
                 <div className="device-head">
                   <div className="device-avatar" data-platform={d.platform}>
@@ -907,22 +929,46 @@ function DevicesView({
                       onChange={() => void togglePermission(d.device_id, d.permissions, "auto_apply")}
                     />
                   </label>
-                  <div className="toggle-row disabled" aria-disabled="true">
+                  <label className="toggle-row">
                     <div>
                       <span>File transfer</span>
-                      <small>Coming in a later milestone — not available yet</small>
+                      <small>
+                        Accept files from this device (up to 50 MiB), saved to the received folder
+                        after size and BLAKE3 verification
+                      </small>
                     </div>
-                    <input type="checkbox" checked={false} disabled readOnly />
-                  </div>
+                    <input
+                      type="checkbox"
+                      checked={d.permissions.receive_files}
+                      onChange={() => void togglePermission(d.device_id, d.permissions, "receive_files")}
+                    />
+                  </label>
                 </div>
                 <div className="device-foot">
                   <span className="muted small">Paired {new Date(d.paired_at_ms).toLocaleDateString()}</span>
-                  <button className="button danger-ghost small" onClick={() => void forget(d.device_id, d.name)}>
-                    Forget
-                  </button>
+                  <div className="device-actions">
+                    {d.online && peer?.supports_files && (
+                      <button
+                        className="button small"
+                        disabled={peer.sending_file}
+                        onClick={() => void pickAndSendFile(d.device_id, d.name)}
+                      >
+                        <Icon name="folder" size={14} /> {peer.sending_file ? "Sending…" : "Send file…"}
+                      </button>
+                    )}
+                    <button className="button danger-ghost small" onClick={() => void forget(d.device_id, d.name)}>
+                      Forget
+                    </button>
+                  </div>
                 </div>
+                {d.online && peer && !peer.supports_files && (
+                  <p className="muted small device-note">
+                    This device&rsquo;s version doesn&rsquo;t support file transfer yet.
+                  </p>
+                )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -1069,6 +1115,14 @@ function SettingsView({
     }
   };
 
+  const openReceived = async () => {
+    try {
+      await api.openReceivedFolder();
+    } catch (e) {
+      onError(errorText(e));
+    }
+  };
+
   return (
     <div className="view settings-view">
       <section className="panel">
@@ -1138,6 +1192,33 @@ function SettingsView({
             />
           </label>
         </div>
+      </section>
+
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h3>File transfer</h3>
+            <p>
+              Files from trusted devices (up to 50 MiB each) travel over the same encrypted link.
+              The name is sanitised, the size and BLAKE3 checksum are verified, and only then is
+              the file saved. Incoming files are never added to clipboard history.
+            </p>
+          </div>
+          <button className="button" onClick={() => void openReceived()}>
+            <Icon name="folder" size={16} /> Open received folder
+          </button>
+        </div>
+        <dl className="info-list">
+          <div>
+            <dt>Received files</dt>
+            <dd className="mono small wrap">{status.received_dir}</dd>
+          </div>
+        </dl>
+        <p className="muted small">
+          Whether a device may send you files is controlled by the <em>File transfer</em> toggle on
+          its card in the Devices tab. Received files are stored unencrypted, like anything else
+          you save to disk.
+        </p>
       </section>
 
       <section className="panel">

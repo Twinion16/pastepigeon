@@ -85,6 +85,14 @@ export async function sendText(text: string): Promise<number> {
   return invoke<number>("send_text", { text });
 }
 
+export async function sendFile(deviceId: string, path: string): Promise<void> {
+  return invoke<void>("send_file", { deviceId, path });
+}
+
+export async function openReceivedFolder(): Promise<void> {
+  return invoke<void>("open_received_folder");
+}
+
 export async function connectTrustedDevice(
   deviceId: string,
   addr: string,
